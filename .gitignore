@@ -1,0 +1,15 @@
+/target
+/Caerascape-Native/
+/Caerascape-Native-*.zip
+/Caerascape-Native-*.tar.gz
+/Caerascape-Live/
+/Caerascape-Live-*.zip
+/Caerascape-Live-*.tar.gz
+/Caerascape/
+/Caerascape-Private-*.zip
+/Caerascape-Private-*.tar.gz
+
+/.previous-builds/
+/Driftwall*/
+/Driftwall-*.zip
+/Driftwall-*.tar.gz
