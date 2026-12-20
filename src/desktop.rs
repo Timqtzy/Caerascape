@@ -59,6 +59,8 @@ impl Player {
             #[cfg(windows)]
             let mut poll = started;
             #[cfg(windows)]
+            let mut check_layer = started;
+            #[cfg(windows)]
             let mut memory_paused = false;
             #[cfg(windows)]
             let mut generation = crate::tray::RESUMED.load(std::sync::atomic::Ordering::Relaxed);
@@ -84,6 +86,12 @@ impl Player {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
+                }
+                #[cfg(windows)]
+                if std::time::Instant::now() >= check_layer {
+                    desktop.host.check_position(&display)?;
+                    desktop.host.ensure_layer();
+                    check_layer = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 }
                 #[cfg(windows)]
                 if last.is_some() {
@@ -401,7 +409,7 @@ use windows_sys::{
     core::w,
 };
 #[cfg(windows)]
-struct Host(HWND);
+struct Host(HWND, bool);
 #[cfg(windows)]
 impl Host {
     fn new(display: &Display) -> Result<Self, String> {
@@ -411,8 +419,13 @@ impl Host {
             if prog.is_null() {
                 return Err("Windows Explorer desktop unavailable".into());
             }
-            SendMessageTimeoutW(prog, 0x052c, 13, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
-            SendMessageTimeoutW(prog, 0x052c, 13, 1, SMTO_ABORTIFHUNG, 1000, null_mut());
+            // Asking Explorer for another WorkerW can bury a sibling monitor.
+            if FindWindowExW(prog, null_mut(), w!("SHELLDLL_DefView"), null()).is_null()
+                || FindWindowExW(prog, null_mut(), w!("WorkerW"), null()).is_null()
+            {
+                SendMessageTimeoutW(prog, 0x052c, 13, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
+                SendMessageTimeoutW(prog, 0x052c, 13, 1, SMTO_ABORTIFHUNG, 1000, null_mut());
+            }
             let icons = FindWindowExW(prog, null_mut(), w!("SHELLDLL_DefView"), null());
             let raised = !icons.is_null()
                 && !FindWindowExW(prog, null_mut(), w!("WorkerW"), null()).is_null();
@@ -467,7 +480,7 @@ impl Host {
             if hwnd.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let host = Host(hwnd);
+            let host = Host(hwnd, raised);
             if raised && SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
                 return Err(format!(
                     "Cannot enable desktop composition: {}",
@@ -492,6 +505,81 @@ impl Host {
                 return Err("Cannot position wallpaper".into());
             }
             Ok(host)
+        }
+    }
+    fn check_position(&self, display: &Display) -> Result<(), String> {
+        unsafe {
+            let mut rect = RECT::default();
+            let parent = GetParent(self.0);
+            if parent.is_null() || GetWindowRect(self.0, &mut rect) == 0 {
+                return Err("Explorer detached the wallpaper window".into());
+            }
+            if display.w > 0
+                && (
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                ) != (display.x, display.y, display.w, display.h)
+            {
+                let mut origin = POINT {
+                    x: display.x,
+                    y: display.y,
+                };
+                if ScreenToClient(parent, &mut origin) == 0
+                    || SetWindowPos(
+                        self.0,
+                        null_mut(),
+                        origin.x,
+                        origin.y,
+                        display.w,
+                        display.h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    ) == 0
+                {
+                    return Err("Explorer could not reposition the wallpaper".into());
+                }
+            }
+            if !cfg!(test) && IsWindowVisible(self.0) == 0 {
+                ShowWindow(self.0, SW_SHOWNOACTIVATE);
+            }
+        }
+        Ok(())
+    }
+    // Explorer may restack its background after login. Any number of
+    // monitor windows can share the band between DefView and WorkerW.
+    fn ensure_layer(&self) {
+        if !self.1 {
+            return;
+        }
+        unsafe {
+            let parent = GetParent(self.0);
+            if parent.is_null() {
+                return;
+            }
+            let icons = FindWindowExW(parent, null_mut(), w!("SHELLDLL_DefView"), null());
+            let worker = FindWindowExW(parent, null_mut(), w!("WorkerW"), null());
+            if icons.is_null() || worker.is_null() {
+                return;
+            }
+            let mut sibling = GetWindow(icons, GW_HWNDNEXT);
+            while !sibling.is_null() && sibling != worker {
+                if sibling == self.0 {
+                    return;
+                }
+                sibling = GetWindow(sibling, GW_HWNDNEXT);
+            }
+            if sibling == worker {
+                SetWindowPos(
+                    self.0,
+                    icons,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
         }
     }
     fn draw(&self, img: &image::RgbaImage, s: &Settings) -> Result<(), String> {
@@ -736,5 +824,42 @@ fn independent_hosts() {
         assert_eq!(b.left, right.x);
         drop(first);
         assert_ne!(IsWindow(second.0), 0);
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "requires Explorer with raised desktop icons"]
+fn repair_covered_monitor_without_reordering_neighbor() {
+    let screens = crate::display::discover();
+    let first = Host::new(&screens[0]).unwrap();
+    if !first.1 {
+        return;
+    }
+    let second = Host::new(screens.last().unwrap()).unwrap();
+    unsafe {
+        let parent = GetParent(first.0);
+        let worker = FindWindowExW(parent, null_mut(), w!("WorkerW"), null());
+        let icons = FindWindowExW(parent, null_mut(), w!("SHELLDLL_DefView"), null());
+        assert!(!worker.is_null() && !icons.is_null());
+        assert_ne!(
+            SetWindowPos(
+                first.0,
+                worker,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+            ),
+            0
+        );
+        assert_eq!(GetWindow(worker, GW_HWNDNEXT), first.0);
+        first.ensure_layer();
+        second.ensure_layer();
+        first.ensure_layer();
+        assert_eq!(GetWindow(icons, GW_HWNDNEXT), first.0);
+        assert_eq!(GetWindow(first.0, GW_HWNDNEXT), second.0);
+        assert_eq!(IsWindowVisible(first.0), 0);
     }
 }
