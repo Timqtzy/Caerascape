@@ -84,7 +84,9 @@ Right-click the Caerascape notification icon and check **Start with Windows** to
 
 Click the icon or launch caerascape.exe to reopen the manager. X hides it while playback continues. **Quit Caerascape** exits the app and preserves the saved monitor assignments. **Stop** clears the selected display's assignment. Use **Apply to display** to save a wallpaper and its playback settings. Browsing and unapplied edits leave the saved assignment unchanged. Windows reloads each connected display's saved wallpaper when Caerascape opens. The most recently played playlist item resumes as an individual wallpaper.
 
-The sign-in command uses the --tray option. Caerascape identifies Windows monitors by device interface when available and falls back to display names. Moving a monitor to another port can change the identifier. If needed, refresh the display list and reapply the wallpaper.
+The Windows sign-in command uses `--tray`. Caerascape checks the monitor layout every five seconds and when Windows reports a display change. Unplugging a monitor preserves its last applied wallpaper. Reconnecting it restores that wallpaper. Screens whose location and size stay the same keep playing. Wake and Explorer restart notifications rebuild the wallpaper windows. With **Retry failed wallpaper startup** enabled, a failed player retries after 3, 6, 12, 24 and 48 seconds, then once a minute.
+
+Monitor assignments use Windows device interface paths when available. If Windows assigns a different path after a port or driver change, select the new display and apply its wallpaper once.
 
 On Windows, the selector lists Explorer monitors from left to right. On X11 install `xrandr` for output detection. On wlroots Wayland install `wlr-randr` with JSON support or use `swaymsg`. If detection fails, the selector falls back to **All displays**.
 
