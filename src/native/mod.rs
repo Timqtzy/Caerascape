@@ -1,0 +1,804 @@
+mod atlas;
+mod audio;
+mod context;
+mod dance;
+mod script;
+#[cfg(windows)]
+#[test]
+#[ignore = "private workshop MP4"]
+fn loose_video() -> R<()> {
+    let file = Path::new("Caerascape-Native/Collection/3839711244/4K30FPS10S_fps60.mp4");
+    let mut r = Renderer::open(file, true, 1.)?;
+    assert!(matches!(r.engine, Engine::SystemVideo(_)));
+    let mut out = image::RgbaImage::new(1, 1);
+    let mut last = Vec::new();
+    for time in [0., 0.3, 9.8, 10.3, 10.6] {
+        assert!(r.tick(time, None, &mut out)?, "frame {time}");
+        assert_eq!(out.width() * 2, out.height() * 3);
+        let sample = out
+            .as_raw()
+            .iter()
+            .step_by(997)
+            .copied()
+            .collect::<Vec<_>>();
+        assert_ne!(sample, last);
+        last = sample;
+    }
+    Ok(())
+}
+mod fx;
+mod gpu;
+mod lighting;
+#[cfg(windows)]
+mod loopback;
+#[cfg(windows)]
+mod mf;
+mod movie;
+mod rig;
+mod shelf;
+mod spine;
+use gpu::*;
+use serde_json::Value as V;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+pub(crate) type Present<'a> = Option<&'a dyn Fn(&[u8]) -> Result<(), String>>;
+type R<T> = Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn local(dir: &Path, name: &str) -> R<PathBuf> {
+    if name.contains(['/', '\\', ':']) || name == ".." || name == "." || name.is_empty() {
+        return Err("Invalid project filename".into());
+    }
+    Ok(dir.join(name))
+}
+fn json(p: &Path) -> R<V> {
+    serde_json::from_str(
+        std::fs::read_to_string(p)
+            .map_err(err)?
+            .trim_start_matches('\u{feff}'),
+    )
+    .map_err(err)
+}
+fn val(v: &V) -> &V {
+    v.get("value").unwrap_or(v)
+}
+fn arr(v: &V) -> &[V] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+fn string(v: &V) -> &str {
+    val(v).as_str().unwrap_or_default()
+}
+fn num(v: &V, default: f32) -> f32 {
+    let x = val(v);
+    x.as_f64()
+        .map(|n| n as f32)
+        .or_else(|| x.as_bool().map(|b| b as u8 as f32))
+        .unwrap_or(default)
+}
+fn numbers(v: &V) -> Vec<f32> {
+    match val(v) {
+        V::String(x) => x.split([' ', ',']).filter_map(|s| s.parse().ok()).collect(),
+        V::Array(a) => a.iter().map(|v| num(v, 0.)).collect(),
+        _ => vec![num(v, 0.)],
+    }
+}
+fn vec3(v: &V, d: f32) -> [f32; 3] {
+    let mut a = [d; 3];
+    match val(v) {
+        V::String(x) => {
+            for (out, n) in a
+                .iter_mut()
+                .zip(x.split([' ', ',']).filter_map(|s| s.parse::<f32>().ok()))
+            {
+                *out = n
+            }
+        }
+        V::Array(x) => {
+            for (out, n) in a.iter_mut().zip(x) {
+                *out = num(n, 0.)
+            }
+        }
+        V::Null => {}
+        x => a[0] = num(x, 0.),
+    }
+    a
+}
+fn random(n: u32) -> f32 {
+    let n = (n ^ 0xa8d29151).wrapping_mul(0x7feb352d);
+    let n = (n ^ (n >> 15)).wrapping_mul(0x846ca68b);
+    (n ^ (n >> 16)) as f32 / u32::MAX as f32
+}
+#[test]
+#[ignore = "private shader collection"]
+fn shaders() {
+    let mut failures = vec![];
+    let mut total = 0;
+    for e in std::fs::read_dir("Caerascape-Native/Collection")
+        .unwrap()
+        .flatten()
+    {
+        let p = e.path();
+        if !p.join("resources.json").is_file() {
+            continue;
+        }
+        let d = json(&p.join("resources.json")).unwrap();
+        let mut g = Gpu::open().unwrap();
+        let mut n = 0;
+        for o in arr(&d["scene.json"]["objects"]) {
+            if o["image"].is_null() {
+                continue;
+            }
+            match fx::passes(&mut g, &p, &d, o) {
+                Ok(ps) => n += ps.len(),
+                Err(msg) => failures.push(msg),
+            }
+        }
+        total += n;
+        println!("{p:?} {n} passes")
+    }
+    println!("Compiled {total} passes");
+    assert!(total >= 178);
+    failures.sort();
+    failures.dedup();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+mod layers;
+mod particles;
+use layers::{Scene, Transform, quad};
+enum Engine {
+    #[cfg(windows)]
+    SystemVideo(mf::Reader),
+    Video(movie::Movie, Option<Gpu>),
+    Scene(Gpu, Scene),
+    Web(Gpu, spine::Model),
+    Shelf(Gpu, shelf::Shelf),
+}
+pub struct Renderer {
+    #[cfg(windows)]
+    system: Option<loopback::Loopback>,
+    #[cfg(windows)]
+    retry_output: Option<std::time::Instant>,
+    engine: Engine,
+    state: State,
+    audio: audio::Audio,
+    dir: PathBuf,
+}
+impl Renderer {
+    pub fn open(path: &Path, mute: bool, speed: f32) -> R<Self> {
+        let direct = crate::video(path);
+        let p = if direct {
+            serde_json::json!({"type":"video","file":path.file_name().and_then(|s|s.to_str()).unwrap_or_default()})
+        } else {
+            json(path)?
+        };
+        let dir = path.parent().ok_or("Missing collection folder")?;
+        let engine = match string(&p["type"]).to_lowercase().as_str() {
+            "video" => {
+                let file = if direct {
+                    path.to_owned()
+                } else {
+                    local(dir, string(&p["file"]))?
+                };
+                let software = || -> R<Engine> {
+                    Ok(Engine::Video(
+                        movie::Movie::open(&file)?,
+                        if crate::preferences::CURRENT.with_borrow(|p| {
+                            p.aa || p.lighting() && (p.relief > 0 || p.volume_light > 0)
+                        }) {
+                            Some(Gpu::open()?)
+                        } else {
+                            None
+                        },
+                    ))
+                };
+                #[cfg(windows)]
+                if direct || dir.ends_with("3839711244") {
+                    match mf::Reader::open(&file) {
+                        Ok(reader) => Engine::SystemVideo(reader),
+                        Err(e) => software().map_err(|_| {
+                            format!(
+                                "Windows could not decode {}. Check the installed video codec. {e}",
+                                file.display()
+                            )
+                        })?,
+                    }
+                } else {
+                    software()?
+                }
+                #[cfg(not(windows))]
+                software()?
+            }
+            "web" if dir.join("art/Femme1.gif").is_file() => {
+                let mut g = Gpu::open()?;
+                let shelf = shelf::Shelf::open(&mut g, dir)?;
+                Engine::Shelf(g, shelf)
+            }
+            "web" => {
+                let mut g = Gpu::open()?;
+                let model = spine::Model::open(&mut g, dir)?;
+                Engine::Web(g, model)
+            }
+            "scene" => {
+                let mut g = Gpu::open()?;
+                let scene = Scene::open(&mut g, dir)?;
+                Engine::Scene(g, scene)
+            }
+            _ => return Err("Unsupported live project".into()),
+        };
+        let reactive = matches!(&engine, Engine::Shelf(..))
+            || matches!(&engine,Engine::Scene(_,scene) if scene.reactive);
+        let music = match &engine {
+            #[cfg(windows)]
+            Engine::SystemVideo(_) => Some((
+                if direct {
+                    path.to_owned()
+                } else {
+                    local(dir, string(&p["file"]))?
+                },
+                1.,
+            )),
+            Engine::Shelf(..) => None,
+            Engine::Scene(_, m) => m.music.clone(),
+            Engine::Web(..) => Some((
+                dir.join("assets/audio/Theme_299.ogg"),
+                crate::preferences::CURRENT.with_borrow(|p| num(&p.props["bgmvolume"], 20.) / 100.),
+            )),
+            Engine::Video(..) => Some((local(dir, string(&p["file"]))?, 1.)),
+        };
+        #[cfg(not(windows))]
+        let analyze_music = reactive;
+        #[cfg(windows)]
+        let system = crate::preferences::CURRENT.with_borrow(|p| {
+            if reactive && p.loopback {
+                loopback::Loopback::open(p.reload).ok()
+            } else {
+                None
+            }
+        });
+        #[cfg(windows)]
+        let analyze_music = reactive && system.is_none();
+        Ok(Self {
+            state: State::default(),
+            #[cfg(windows)]
+            system,
+            #[cfg(windows)]
+            retry_output: None,
+            audio: audio::Audio::start(
+                music,
+                mute,
+                speed,
+                analyze_music,
+                dir.ends_with("3854448174"),
+            ),
+            engine,
+            dir: dir.to_owned(),
+        })
+    }
+    #[cfg(windows)]
+    pub fn vram_kib(&self) -> Option<i32> {
+        match &self.engine {
+            Engine::Shelf(g, _)
+            | Engine::Scene(g, _)
+            | Engine::Web(g, _)
+            | Engine::Video(_, Some(g)) => g.vram_kib(),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    pub fn pause(&self, value: bool) {
+        self.audio
+            .paused
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    pub fn tick(
+        &mut self,
+        time: f32,
+        point: Option<crate::bridge::Pointer>,
+        out: &mut image::RgbaImage,
+    ) -> R<bool> {
+        self.tick_to(time, point, out, None)
+    }
+    pub fn tick_to(
+        &mut self,
+        time: f32,
+        point: Option<crate::bridge::Pointer>,
+        out: &mut image::RgbaImage,
+        present: Present<'_>,
+    ) -> R<bool> {
+        let s = &mut self.state;
+        #[cfg(windows)]
+        if self
+            .retry_output
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.system = loopback::Loopback::open(true).ok();
+            self.retry_output = self
+                .system
+                .is_none()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
+        }
+        #[cfg(windows)]
+        if let Some(system) = &mut self.system {
+            if crate::preferences::CURRENT
+                .with_borrow(|p| system.update(&mut s.spectrum, p))
+                .is_err()
+            {
+                // Device removal must never shut down the desktop renderer.
+                self.system = None;
+                self.retry_output = crate::preferences::CURRENT.with_borrow(|p| {
+                    p.reload
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(2))
+                });
+                s.spectrum = [[0.; 128]; 2];
+            }
+        } else {
+            s.spectrum = *self.audio.spectrum.lock().unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            s.spectrum = *self.audio.spectrum.lock().unwrap();
+        }
+        s.dt = (time - s.time).max(0.);
+        s.time = time;
+        s.prev = s.mouse;
+        if let Some((x, y, down)) = point {
+            s.mouse = [x as f32 / 1600., 1. - y as f32 / 900.];
+            s.down = down
+        } else {
+            s.down = false
+        }
+        match &mut self.engine {
+            #[cfg(windows)]
+            Engine::SystemVideo(m) => return m.frame(time, out).map_err(err),
+            Engine::Video(m, g) => {
+                if !m.frame(time, out)? {
+                    return Ok(false);
+                }
+                if let Some(g) = g {
+                    g.video_light(out)?;
+                }
+            }
+            Engine::Scene(g, scene) => {
+                scene.draw(g, s)?;
+                if let Some((file, gain)) = scene.cue() {
+                    self.audio.play(file, gain);
+                }
+                g.finish_to(out, present)?
+            }
+            Engine::Shelf(g, stage) => {
+                stage.draw(g, s)?;
+                g.finish_to(out, present)?;
+            }
+            Engine::Web(g, model) => {
+                let state = State {
+                    mouse: [s.mouse[0], 1. - s.mouse[1]],
+                    ..*s
+                };
+                model.draw(g, &state)?;
+                for cue in model.cues.lock().unwrap().drain(..) {
+                    if crate::preferences::CURRENT.with_borrow(|p| p.props["voicelines"] != false)
+                        && let Some(suffix) = cue.strip_prefix("CH0295_")
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        self.audio.cue(
+                            self.dir
+                                .join("assets/audio")
+                                .join(format!("CH0295_{}.ogg", suffix.to_lowercase())),
+                        );
+                    }
+                }
+                g.finish_to(out, present)?
+            }
+        }
+        Ok(true)
+    }
+}
+#[test]
+#[ignore = "private native playback"]
+fn frames() {
+    let mut errors = vec![];
+    for e in std::fs::read_dir("Caerascape-Native/Collection")
+        .unwrap()
+        .flatten()
+    {
+        let path = e.path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        println!("Testing {name}");
+        let result = (|| -> R<()> {
+            let mut r = Renderer::open(&path.join("project.json"), true, 1.)?;
+            let mut img = image::RgbaImage::new(1, 1);
+            let web = name == "3531814034";
+            let mut first = None;
+            let mut changed = false;
+            for i in 0..if web { 165 } else { 4 } {
+                let t = if web {
+                    i as f32 * 0.15
+                } else if name == "3148465307" {
+                    i as f32 * 0.1
+                } else {
+                    i as f32 * 1.7
+                };
+                if !r.tick(t, Some((940, 710, i == 145)), &mut img)? {
+                    continue;
+                }
+                if let Some(initial) = &first {
+                    if initial != &img {
+                        changed = true;
+                    }
+                } else {
+                    first = Some(img.clone())
+                }
+                if i == 3 || i == 151 {
+                    let mut small = image::imageops::thumbnail(&img, 480, 270);
+                    for p in small.pixels_mut() {
+                        p.0.swap(0, 2)
+                    }
+                    small
+                        .save(format!("target/native-{name}-{i}.png"))
+                        .map_err(err)?;
+                }
+            }
+            if !changed {
+                return Err(format!("No moving frames for {name}"));
+            }
+            if let Engine::Web(_, model) = &r.engine {
+                assert!(model.dialogue_triggered(), "Spine dialogue event missing")
+            }
+            Ok(())
+        })();
+        if let Err(msg) = result {
+            println!("{msg}");
+            errors.push((name.to_string(), msg))
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}")
+}
+
+#[test]
+#[ignore = "private collection, synthetic audio response"]
+fn reactive_frames() -> R<()> {
+    for id in ["3362788632", "3608852543", "3614775101"] {
+        let path = PathBuf::from("Caerascape-Native/Collection")
+            .join(id)
+            .join("project.json");
+        let mut r = Renderer::open(&path, true, 1.)?;
+        let Engine::Scene(g, scene) = &mut r.engine else {
+            unreachable!()
+        };
+        let mut out = image::RgbaImage::new(0, 0);
+        for i in 0..=1 {
+            let s = State {
+                time: 4.,
+                dt: 0.016,
+                spectrum: [[i as f32 * 0.30; 128]; 2],
+                ..Default::default()
+            };
+            scene.draw(g, &s)?;
+            g.finish_frame(&mut out)?;
+            let mut small = image::imageops::thumbnail(&out, 480, 270);
+            for px in small.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            small
+                .save(format!("target/react-{id}-{i}.png"))
+                .map_err(err)?;
+        }
+    }
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+#[ignore = "local Windows playback diagnostics"]
+fn resident_memory() -> R<()> {
+    fn log(stage: &str) {
+        use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
+        unsafe {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            let n = std::mem::size_of_val(&m) as u32;
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                n,
+            );
+            println!(
+                "{stage} working set {} MiB private {} MiB",
+                m.WorkingSetSize >> 20,
+                m.PrivateUsage >> 20
+            );
+        }
+    }
+    log("start");
+    for id in ["3653641024", "3148465307", "3148465307", "3653641024"] {
+        crate::preferences::CURRENT
+            .with_borrow_mut(|o| o.win_decoder = std::env::var_os("CAERASCAPE_TEST_MF").is_some());
+        let path = PathBuf::from("Caerascape-Native/Collection")
+            .join(id)
+            .join("project.json");
+        let mut r = Renderer::open(&path, true, 1.)?;
+        log(id);
+        let mut out = image::RgbaImage::new(0, 0);
+        let start = std::time::Instant::now();
+        for i in 0..90 {
+            r.tick(i as f32 / 15., None, &mut out)?;
+            if i == 0 || i == 89 {
+                log("frame");
+            }
+        }
+        println!("elapsed {:?}", start.elapsed());
+        drop(r);
+        drop(out);
+        log("drop");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "one private Workshop project per process, GPU required"]
+fn playback_audit() -> R<()> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
+    let Ok(id) = std::env::var("CAERASCAPE_AUDIT_ID") else {
+        return Ok(());
+    };
+    assert!(id.len() == 10 && id.bytes().all(|b| b.is_ascii_digit()));
+    fn counters() -> (u64, usize, usize) {
+        unsafe {
+            let mut times = [FILETIME::default(); 4];
+            let [a, b, c, d] = &mut times;
+            let handle = GetCurrentProcess();
+            assert_ne!(GetProcessTimes(handle, a, b, c, d), 0);
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = std::mem::size_of_val(&m);
+            assert_ne!(
+                GetProcessMemoryInfo(
+                    handle,
+                    (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                    size as _
+                ),
+                0
+            );
+            (
+                times[2..]
+                    .iter()
+                    .map(|v| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64)
+                    .sum(),
+                m.WorkingSetSize,
+                m.PrivateUsage,
+            )
+        }
+    }
+    let path = Path::new("Caerascape-Native/Collection")
+        .join(&id)
+        .join("project.json");
+    let mut r = Renderer::open(&path, true, 1.)?;
+    let mut img = image::RgbaImage::default();
+    let mut start = 0;
+    let mut sum = [0u64; 2];
+    let mut allocated = None;
+    let mut hashes = std::collections::HashSet::new();
+    for i in 0..180 {
+        if i == 30 {
+            start = counters().0;
+        }
+        let t = i as f32 / 15.;
+        let x = 800. + 140. * (t * 1.2).sin();
+        if let Engine::Scene(g, scene) = &mut r.engine {
+            let state = State {
+                time: t,
+                dt: 1. / 15.,
+                mouse: [x / 1600., 0.5],
+                prev: [0.5 + 0.0875 * ((t - 1. / 15.) * 1.2).sin(), 0.5],
+                spectrum: [[0.3 + 0.2 * (t * 2.).sin(); 128]; 2],
+                down: false,
+            };
+            scene.draw(g, &state)?;
+            g.finish_frame(&mut img)?;
+            let bytes = g
+                .pool
+                .values()
+                .map(|tex| tex.w as u64 * tex.h as u64 * tex.bytes_per_pixel)
+                .sum::<u64>();
+            if i >= 90 {
+                assert_eq!(
+                    *allocated.get_or_insert(bytes),
+                    bytes,
+                    "Texture pool grew after warm-up"
+                );
+            }
+        } else {
+            r.tick(t, Some((x as _, 450, false)), &mut img)?;
+        }
+        if id != "3839711244" {
+            assert_eq!(
+                img.dimensions(),
+                if id == "3148465307" {
+                    (2560, 1440)
+                } else {
+                    (1920, 1080)
+                }
+            );
+        }
+        if i >= 30 {
+            let (_, ws, priv_bytes) = counters();
+            sum[0] += ws as u64;
+            sum[1] += priv_bytes as u64;
+            hashes.insert(
+                img.as_raw()
+                    .iter()
+                    .step_by(4093)
+                    .fold(0u64, |a, &b| a.wrapping_mul(31) + b as u64),
+            );
+        }
+        if i == 179 {
+            println!(
+                "AUDIT {id} cpu_ms/frame {:.3} ws_MB {:.2} commit_MB {:.2} pool_MB {:.2} unique {}",
+                (counters().0 - start) as f64 / 1500000.,
+                sum[0] as f64 / 150e6,
+                sum[1] as f64 / 150e6,
+                allocated.unwrap_or(0) as f64 / 1e6,
+                hashes.len()
+            );
+            for p in img.pixels_mut() {
+                p.0.swap(0, 2);
+            }
+            img.save(format!("target/audit-{id}.png")).map_err(err)?;
+        }
+    }
+    assert!(hashes.len() > 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "private Workshop comparisons at two playback times"]
+fn comparison_samples() -> R<()> {
+    for entry in std::fs::read_dir("Caerascape-Native/Collection").map_err(err)? {
+        let path = entry.map_err(err)?.path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        let mut r = Renderer::open(&path.join("project.json"), true, 1.)?;
+        let mut img = image::RgbaImage::default();
+        let mut spectrum = [[0.; 128]; 2];
+        let mut track = match &r.engine {
+            Engine::Scene(_, scene) if scene.reactive => scene
+                .music
+                .as_ref()
+                .map(audio::TestTrack::open)
+                .transpose()?,
+            _ => None,
+        };
+        for i in 0..=200 {
+            let time = i as f32 / 15.;
+            if let Engine::Scene(g, scene) = &mut r.engine {
+                if let Some(source) = &mut track {
+                    source.sample(time, &mut spectrum);
+                }
+                scene.draw(
+                    g,
+                    &State {
+                        time,
+                        dt: 1. / 15.,
+                        spectrum,
+                        ..State::default()
+                    },
+                )?;
+                if i != 82 && i != 200 {
+                    continue;
+                }
+                g.finish_frame(&mut img)?;
+            } else {
+                r.tick(time, None, &mut img)?;
+            }
+            if i == 82 || i == 200 {
+                let label = if i == 82 { "intro" } else { "scene" };
+                println!(
+                    "sample {name} {label} bass {:.3} {:.3}",
+                    spectrum[0][0], spectrum[1][0]
+                );
+                let mut rgb = img.clone();
+                for p in rgb.pixels_mut() {
+                    p.0.swap(0, 2);
+                    p[3] = 255;
+                }
+                rgb.save(format!("target/{label}-{name}.png"))
+                    .map_err(err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "private Workshop source and GPU"]
+fn abyss_detail() -> R<()> {
+    let dir = Path::new("Caerascape-Native/Collection/3653641024");
+    let mut g = Gpu::open()?;
+    let mut scene = Scene::open(&mut g, dir)?;
+    let mut out = image::RgbaImage::default();
+    for (index, time) in [0.0, 2.5, 5.1, 9.8].into_iter().enumerate() {
+        scene.draw(
+            &mut g,
+            &State {
+                time,
+                dt: 1. / 15.,
+                ..Default::default()
+            },
+        )?;
+        g.finish_frame(&mut out)?;
+        assert_eq!(out.dimensions(), (1920, 1080));
+        // At this time the flat cheek used to have a broad horizontal flash.
+        if index == 3 {
+            let blue = |y| {
+                (935..980)
+                    .map(|x| out.get_pixel(x, y)[0] as i32)
+                    .sum::<i32>()
+                    / 45
+            };
+            assert!(
+                (blue(785) - blue(800)).abs() < 8,
+                "Horizontal streak in depth-of-field pass"
+            );
+            assert!(g.pool.contains_key("ping@4096x2250"));
+        }
+        for p in out.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        out.save(format!("target/abyss-{}-{index}.png", g.screen.w))
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "run explicitly with CAERASCAPE_DUAL_SECONDS to measure two active monitors"]
+fn two_displays() -> R<()> {
+    let Ok(seconds) = std::env::var("CAERASCAPE_DUAL_SECONDS") else {
+        return Ok(());
+    };
+    let seconds = seconds.parse::<u32>().map_err(err)?.clamp(5, 300);
+    let workers = ["3148465307", "2846548122"].map(|id| {
+        std::thread::spawn(move || -> R<()> {
+            let mut r = Renderer::open(
+                &Path::new("Caerascape-Native/Collection")
+                    .join(id)
+                    .join("project.json"),
+                true,
+                1.,
+            )?;
+            let mut out = image::RgbaImage::default();
+            let begin = std::time::Instant::now();
+            let mut rendered = 0;
+            let present = |b: &[u8]| {
+                assert_eq!(b.len(), 1920 * 1080 * 4);
+                std::hint::black_box(b[0]);
+                Ok(())
+            };
+            for i in 0..seconds * 15 {
+                std::thread::sleep(
+                    std::time::Duration::from_secs_f64(i as f64 / 15.)
+                        .saturating_sub(begin.elapsed()),
+                );
+                if r.tick_to(i as f32 / 15., None, &mut out, Some(&present))? {
+                    rendered += 1;
+                }
+            }
+            println!(
+                "{id} rendered {rendered} in {:.2}s",
+                begin.elapsed().as_secs_f32()
+            );
+            assert!(rendered >= seconds * 10);
+            Ok(())
+        })
+    });
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    Ok(())
+}
