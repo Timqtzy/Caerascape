@@ -1,4 +1,4 @@
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
     pub id: String,
     pub x: i32,
@@ -188,10 +188,24 @@ pub fn monitor_key(name: &str) -> Option<String> {
         cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
         ..Default::default()
     };
-    if unsafe { EnumDisplayDevicesW(name.as_ptr(), 0, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }
-        == 0
-    {
-        return None;
+    // A disconnected output may still occupy index zero.
+    let mut index = 0;
+    loop {
+        if unsafe {
+            EnumDisplayDevicesW(
+                name.as_ptr(),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+            break;
+        }
+        index += 1;
     }
     let end = device
         .DeviceID

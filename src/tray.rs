@@ -25,6 +25,7 @@ thread_local! {
     static ICON:Cell<HICON>=const{Cell::new(null_mut())};
     static HIDDEN:Cell<bool>=const{Cell::new(false)};
     static EXIT:Cell<bool>=const{Cell::new(false)};
+    static REBUILD:Cell<bool>=const{Cell::new(false)};
     static REFRESH:Cell<bool>=const{Cell::new(false)};
     static CREATED:Cell<u32>=const{Cell::new(0)};
 }
@@ -199,21 +200,34 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 )
                 && data.DataLength >= 4
             {
-                crate::policy::ASLEEP
-                    .store(data.Data[0] == 0, std::sync::atomic::Ordering::Relaxed);
+                let asleep = data.Data[0] == 0;
+                if crate::policy::ASLEEP.swap(asleep, std::sync::atomic::Ordering::Relaxed)
+                    && !asleep
+                {
+                    REFRESH.set(true);
+                }
             }
             return 1;
         },
-        WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC as usize => {
+        WM_POWERBROADCAST
+            if wp == PBT_APMRESUMEAUTOMATIC as usize || wp == PBT_APMRESUMESUSPEND as usize =>
+        {
             crate::policy::ASLEEP.store(false, std::sync::atomic::Ordering::Relaxed);
+            REBUILD.set(true);
+            REFRESH.set(true);
             RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return 1;
         }
         WM_DISPLAYCHANGE => REFRESH.set(true),
+        WM_DEVICECHANGE => {
+            REFRESH.set(true);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
         m if m != 0 && m == CREATED.get() => {
             if !notify(hwnd, NIM_ADD) {
                 show()
             }
+            REBUILD.set(true);
             REFRESH.set(true)
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -345,8 +359,19 @@ impl Tray {
     pub fn quitting(&self) -> bool {
         EXIT.get()
     }
-    pub fn refresh(&self) -> bool {
-        REFRESH.replace(false)
+}
+pub fn take_refresh() -> Option<bool> {
+    REFRESH.replace(false).then(|| REBUILD.replace(false))
+}
+#[cfg(test)]
+pub fn simulate_resume() {
+    unsafe {
+        callback(
+            null_mut(),
+            WM_POWERBROADCAST,
+            PBT_APMRESUMEAUTOMATIC as usize,
+            0,
+        );
     }
 }
 impl Drop for Tray {

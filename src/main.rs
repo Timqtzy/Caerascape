@@ -148,6 +148,15 @@ enum Tab {
     Workshop,
     Editor,
 }
+// Keep unaffected renderers (including playlist progress) alive. A moved
+// display needs a new child window even when its device path is unchanged.
+fn retain_players<T>(
+    players: &mut HashMap<String, T>,
+    old: &[display::Display],
+    new: &[display::Display],
+) {
+    players.retain(|key, _| old.iter().any(|d| d.id == *key && new.contains(d)));
+}
 struct App {
     property_cache: HashMap<PathBuf, serde_json::Value>,
     background: bool,
@@ -160,6 +169,10 @@ struct App {
     restore_at: Option<Instant>,
     #[cfg(windows)]
     retries: u8,
+    #[cfg(windows)]
+    scan_at: Instant,
+    #[cfg(windows)]
+    rebuild_hosts: bool,
     config: PathBuf,
     lib: Library,
     paths: Vec<PathBuf>,
@@ -223,15 +236,30 @@ impl App {
     }
     fn new(
         ctx: &Context,
+        paths: Vec<PathBuf>,
+        background: bool,
+        #[cfg(windows)] tray: Option<tray::Tray>,
+    ) -> Self {
+        Self::from_config(
+            ctx,
+            paths,
+            background,
+            data_dir().join("library.json"),
+            #[cfg(windows)]
+            tray,
+        )
+    }
+    fn from_config(
+        ctx: &Context,
         mut paths: Vec<PathBuf>,
         background: bool,
+        config: PathBuf,
         #[cfg(windows)] tray: Option<tray::Tray>,
     ) -> Self {
         if !background {
             Self::style(ctx);
         }
         let arg = std::env::args().nth(1);
-        let config = data_dir().join("library.json");
         let mut lib: Library = fs::read(&config)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -296,6 +324,10 @@ impl App {
             restore_at: None,
             #[cfg(windows)]
             retries: 0,
+            #[cfg(windows)]
+            scan_at: Instant::now() + Duration::from_secs(2),
+            #[cfg(windows)]
+            rebuild_hosts: false,
             #[cfg(windows)]
             shell: Default::default(),
             dialog: None,
@@ -364,6 +396,13 @@ impl App {
         }
         a
     }
+    #[cfg(windows)]
+    fn retry_playback(&mut self) {
+        let wait = (3u64 << self.retries.min(5)).min(60);
+        self.retries = self.retries.saturating_add(1);
+        self.restore_at
+            .get_or_insert(Instant::now() + Duration::from_secs(wait));
+    }
     fn restore(&mut self) {
         let mut errors = vec![];
         for i in 0..self.displays.len() {
@@ -378,9 +417,10 @@ impl App {
             }
         }
         #[cfg(windows)]
-        if self.lib.options.recover && !errors.is_empty() && self.retries < 5 {
-            self.retries += 1;
-            self.restore_at = Some(Instant::now() + Duration::from_secs(3));
+        if errors.is_empty() {
+            self.restore_at = None;
+        } else if self.lib.options.recover {
+            self.retry_playback();
         }
         if !errors.is_empty() {
             self.message = errors.join(" | ");
@@ -420,10 +460,14 @@ impl App {
         }
     }
     fn refresh(&mut self) {
-        let id = self.displays.get(self.screen).map(|d| d.id.clone());
-        self.displays = display::discover();
+        let displays = self.snapshot();
+        self.apply_layout(displays);
+    }
+    fn snapshot(&mut self) -> Vec<display::Display> {
+        #[allow(unused_mut)]
+        let mut displays = display::discover();
         #[cfg(windows)]
-        for d in &mut self.displays {
+        for d in &mut displays {
             if let Some(stable) = display::monitor_key(&d.id) {
                 if !self.lib.displays.contains_key(&stable)
                     && let Some(old) = self.lib.displays.remove(&d.id)
@@ -433,13 +477,17 @@ impl App {
                 d.id = stable;
             }
         }
+        displays
+    }
+    fn apply_layout(&mut self, displays: Vec<display::Display>) {
+        let id = self.displays.get(self.screen).map(|d| d.id.clone());
+        retain_players(&mut self.playing, &self.displays, &displays);
+        self.displays = displays;
         self.screen = self
             .displays
             .iter()
             .position(|d| Some(&d.id) == id.as_ref())
             .unwrap_or(0);
-        self.playing
-            .retain(|key, _| self.displays.iter().any(|d| d.id == *key));
         for d in &self.displays {
             self.lib
                 .displays
@@ -605,6 +653,10 @@ impl App {
                     self.event(1, &e);
                     self.message = format!("Display {} · {e}", i + 1);
                     self.playing.remove(&key);
+                    #[cfg(windows)]
+                    if self.lib.options.recover {
+                        self.retry_playback();
+                    }
                 } else if a.rotating
                     && !a.desktop.feed.lock().unwrap().paused
                     && a.since.elapsed().as_secs() >= 60 * self.lib.displays[&key].minutes as u64
@@ -661,6 +713,7 @@ impl App {
                 });
             if ui.small_button("Refresh").clicked() {
                 self.refresh();
+                self.restore();
                 idx = self.screen;
             }
         });
@@ -1140,28 +1193,62 @@ impl App {
         #[cfg(not(windows))]
         let _ = ctx;
         #[cfg(windows)]
-        if let Some(tray) = &self.tray {
-            if tray.refresh() {
+        {
+            let now = Instant::now();
+            if let Some(rebuild) = tray::take_refresh() {
+                self.rebuild_hosts |= rebuild;
+                self.scan_at = now + Duration::from_millis(900);
                 self.retries = 0;
-                self.restore_at = Some(Instant::now() + Duration::from_secs(1));
-                self.playing.clear();
+                self.restore_at = Some(self.scan_at);
             }
-        }
-        #[cfg(windows)]
-        if let Some(at) = self.restore_at {
-            if at <= Instant::now() {
-                self.restore_at = None;
-                self.refresh();
-                if let Err(e) = self
-                    .shell
-                    .set(self.lib.options.icons, self.lib.options.disable_fade)
-                {
-                    self.message = e;
+            if now >= self.scan_at || self.restore_at.is_some_and(|t| now >= t) {
+                self.scan_at = now + Duration::from_secs(5);
+                if policy::ASLEEP.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.restore_at = Some(self.scan_at);
+                } else {
+                    let next = self.snapshot();
+                    // During sign-in and driver reconfiguration Windows may
+                    // temporarily return no desktops or anonymous outputs.
+                    let incomplete = next.iter().any(|d| {
+                        d.id == "ALL"
+                            || (d.id.starts_with(r"\\.\DISPLAY")
+                                && self
+                                    .lib
+                                    .displays
+                                    .keys()
+                                    .any(|k| k.starts_with(r"\\?\DISPLAY#")))
+                    });
+                    if incomplete && (next[0].id == "ALL" || self.retries < 3) {
+                        self.retries = self.retries.saturating_add(1);
+                        self.restore_at = Some(now + Duration::from_secs(1));
+                    } else {
+                        let changed = next != self.displays;
+                        let rebuild = std::mem::take(&mut self.rebuild_hosts);
+                        if rebuild {
+                            self.playing.clear();
+                        }
+                        if changed {
+                            self.retries = 0;
+                            self.apply_layout(next);
+                        }
+                        if changed || rebuild || self.restore_at.is_some_and(|t| now >= t) {
+                            self.restore_at = None;
+                            if (changed || rebuild)
+                                && let Err(e) = self
+                                    .shell
+                                    .set(self.lib.options.icons, self.lib.options.disable_fade)
+                            {
+                                self.message = e;
+                            }
+                            self.restore();
+                        } else if self.restore_at.is_none() {
+                            self.retries = 0;
+                        }
+                    }
                 }
-                self.restore();
-            } else {
-                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
+            let next = self.restore_at.unwrap_or(self.scan_at).min(self.scan_at);
+            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
     }
     #[cfg(windows)]
@@ -1414,4 +1501,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "uses two connected Windows monitors and hidden wallpaper windows"]
+fn monitor_recovery() {
+    let folder = std::env::temp_dir().join(format!("caerascape-displays-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let cfg = folder.join("library.json");
+    let ctx = Context::default();
+    let paths: Vec<_> = ["left.png", "right.png"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let path = folder.join(n);
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([i as u8, 100, 150, 255]))
+                .save(&path)
+                .unwrap();
+            path
+        })
+        .collect();
+    let open = || App::from_config(&ctx, paths.clone(), true, cfg.clone(), None);
+    let mut app = open();
+    let screens = app.displays.clone();
+    assert_eq!(screens.len(), 2);
+    let left = &screens[0].id;
+    let right = &screens[1].id;
+    assert!(left.starts_with(r"\\?\DISPLAY#") && right.starts_with(r"\\?\DISPLAY#"));
+    assert_ne!(left, right);
+    for (i, d) in screens.iter().enumerate() {
+        app.lib.displays.get_mut(&d.id).unwrap().applied = Some(Assignment {
+            path: paths[i].clone(),
+            settings: Settings::default(),
+        });
+    }
+    app.persist();
+    drop(app);
+    let mut app = open();
+    assert_eq!(app.playing[left].path, paths[0]);
+    assert_eq!(app.playing[right].path, paths[1]);
+    let before = app.playing[left].since;
+    app.apply_layout(vec![screens[0].clone()]);
+    app.restore();
+    assert_eq!(app.playing.len(), 1);
+    assert_eq!(app.playing[left].since, before);
+    assert_eq!(
+        app.lib.displays[right].applied.as_ref().unwrap().path,
+        paths[1]
+    );
+    // No WM_DISPLAYCHANGE: a periodic scan still detects the returning monitor.
+    app.scan_at = Instant::now();
+    app.maintain(&ctx);
+    assert_eq!(app.playing[left].since, before);
+    assert_eq!(app.playing[right].path, paths[1]);
+    let mut moved = screens.clone();
+    moved[1].x = -1920;
+    app.apply_layout(moved);
+    assert!(!app.playing.contains_key(right));
+    assert_eq!(app.playing[left].since, before);
+    app.apply_layout(screens.clone());
+    app.restore();
+    tray::simulate_resume();
+    app.maintain(&ctx);
+    assert!(app.rebuild_hosts);
+    app.scan_at = Instant::now();
+    app.maintain(&ctx);
+    assert!(app.playing[left].since > before);
+    assert_eq!(app.playing[right].path, paths[1]);
+    app.stop(right);
+    app.apply_layout(vec![screens[0].clone()]);
+    app.scan_at = Instant::now();
+    app.maintain(&ctx);
+    assert!(!app.playing.contains_key(right));
+    app.playing.remove(left);
+    let delayed = folder.join("delayed.png");
+    app.lib
+        .displays
+        .get_mut(left)
+        .unwrap()
+        .applied
+        .as_mut()
+        .unwrap()
+        .path = delayed.clone();
+    for _ in 0..8 {
+        app.restore_at = Some(Instant::now());
+        app.maintain(&ctx);
+        assert!(app.restore_at.is_some());
+    }
+    fs::copy(&paths[0], &delayed).unwrap();
+    app.restore_at = Some(Instant::now());
+    app.maintain(&ctx);
+    assert_eq!(app.playing[left].path, delayed);
+    assert!(app.restore_at.is_none());
+    drop(app);
+    for path in paths.iter().chain([&cfg, &delayed]) {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(folder).unwrap();
 }
