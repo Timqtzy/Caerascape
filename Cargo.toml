@@ -1,0 +1,49 @@
+[package]
+name = "caerascape"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rquickjs = "0.15"
+gif = "0.14"
+color_quant = "1"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts","glow","wayland","x11"] }
+image = { version = "0.25", default-features = false, features = ["png","jpeg","gif","webp","bmp","tiff","ico","tga","pnm","hdr","dds"] }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lz4_flex = "0.11"
+texture2ddecoder = "0.1"
+glow = "0.16"
+bytemuck = "1"
+glam = "0.30"
+regex = "1"
+rusty_spine = "0.8"
+mp4 = "0.14"
+openh264 = "0.9"
+ab_glyph = "0.2"
+chrono = "0.4"
+symphonia = { version="0.5", features=["mp3","aac","isomp4"] }
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell","Win32_System_WinRT","System_UserProfile","Storage","Storage_Streams","Win32_Media_MediaFoundation","Win32_Graphics_Direct3D","Win32_Graphics_Direct3D11","Win32_Graphics_Dxgi","Win32_Graphics_Dxgi_Common","Foundation"] }
+windows-sys = {version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Graphics_OpenGL","Win32_Media_Audio","Win32_UI_Shell","Win32_System_Registry","Win32_System_Power","Win32_System_SystemServices","Win32_System_Threading","Win32_System_Recovery","Win32_System_ProcessStatus"]}
+
+[target.'cfg(target_os="linux")'.dependencies]
+x11rb = "0.13"
+khronos-egl = {version="6",features=["dynamic"]}
+
+[profile.dev]
+debug = 0
+
+[build-dependencies]
+gif = "0.14"
+
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 2
