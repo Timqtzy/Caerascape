@@ -8,7 +8,53 @@ fn hash(mut n: u32) -> f32 {
     n = n.wrapping_mul(2246822519);
     n as f32 / u32::MAX as f32
 }
+// Compile the fixed sprite shaders on the build host. No compiler DLL is
+// needed by the background renderer. Cross-builds can still use OpenGL.
+#[cfg(windows)]
+fn sprite_shaders(out: &std::path::Path) {
+    use windows::{Win32::Graphics::Direct3D::Fxc::*, core::s};
+    let source = include_bytes!("src/native/sprite.hlsl");
+    for (entry, profile, file) in [
+        (s!("vs"), s!("vs_4_0"), "sprite-vs.bin"),
+        (s!("ps"), s!("ps_4_0"), "sprite-ps.bin"),
+    ] {
+        unsafe {
+            let mut code = None;
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                None,
+                None,
+                None,
+                entry,
+                profile,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut code,
+                None,
+            )
+            .expect("compile sprite shader");
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            std::fs::write(out.join(file), bytes).unwrap();
+        }
+    }
+}
+
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        println!("cargo:rerun-if-changed=src/native/sprite.hlsl");
+        #[cfg(windows)]
+        sprite_shaders(&out);
+        #[cfg(not(windows))]
+        for file in ["sprite-vs.bin", "sprite-ps.bin"] {
+            std::fs::write(out.join(file), []).unwrap();
+        }
+    }
     if std::env::var("TARGET").is_ok_and(|t| t.ends_with("windows-msvc")) {
         // Layered child windows require a Windows 8+ compatibility declaration.
         println!("cargo:rerun-if-changed=caerascape.manifest");
