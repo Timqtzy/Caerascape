@@ -323,7 +323,6 @@ impl App {
                                 continue;
                             }
                             if !self.paths.contains(&path) {
-                                self.covers.push(thumb(ui.ctx(), &path));
                                 self.paths.push(path.clone());
                                 self.lib.imports.push(path.clone());
                             }

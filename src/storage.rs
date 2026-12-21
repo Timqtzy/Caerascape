@@ -1,4 +1,4 @@
-// Btrfs keeps the package byte-for-byte readable by Steam and Caerascape.
+// Btrfs keeps the package byte-for-byte readable by Caerascape.
 use std::{
     fs,
     path::Path,
@@ -15,7 +15,7 @@ pub fn start(
     std::thread::spawn(move || {
         let result = match compress(&path) {
             Ok(()) => format!(
-                "{title} · Btrfs compression finished. File size shown by Steam stays the same."
+                "{title} · Btrfs compression finished. Logical file size stays the same."
             ),
             Err(err) => format!("{title} · {err}"),
         };
@@ -31,7 +31,7 @@ fn compress(path: &Path) -> Result<(), String> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pkg"))
     {
-        return Err("Select a regular Workshop scene package.".into());
+        return Err("Select a regular local scene package.".into());
     }
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     let output = Command::new("btrfs")

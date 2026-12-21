@@ -97,7 +97,15 @@ fn system() -> Sample {
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     // All output buffers are local and initialized. GetCurrentProcess returns a pseudo-handle.
     unsafe {
-        let p = GetCurrentProcess();
+        let pid = crate::ipc::PARENT.load(Ordering::Relaxed);
+        let p = if pid == 0 {
+            GetCurrentProcess()
+        } else {
+            OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid)
+        };
+        if p.is_null() {
+            return s;
+        }
         let [
             mut idle,
             mut kernel,
@@ -126,6 +134,9 @@ fn system() -> Sample {
         let mut info = PROCESS_MEMORY_COUNTERS::default();
         if K32GetProcessMemoryInfo(p, &mut info, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) != 0 {
             s.rss = Some(info.WorkingSetSize as u64);
+        }
+        if pid != 0 {
+            windows_sys::Win32::Foundation::CloseHandle(p);
         }
     }
     s
@@ -311,8 +322,22 @@ impl Monitor {
             }
         }
         for (name, unit) in [
-            ("App CPU", "%"),
-            ("App RAM", " MiB"),
+            (
+                if cfg!(windows) {
+                    "Player CPU"
+                } else {
+                    "App CPU"
+                },
+                "%",
+            ),
+            (
+                if cfg!(windows) {
+                    "Player RAM"
+                } else {
+                    "App RAM"
+                },
+                " MiB",
+            ),
             ("System CPU", "%"),
             ("System RAM", " GiB"),
             ("GPU load", "%"),
@@ -347,7 +372,7 @@ impl Monitor {
                     values.push(
                         elapsed
                             .filter(|t| *t > 0.)
-                            .map(|t| (count - *old) as f64 / t),
+                            .map(|t| count.saturating_sub(*old) as f64 / t),
                     );
                     *old = count;
                 }
