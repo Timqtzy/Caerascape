@@ -97,7 +97,7 @@ pub enum Live {
     Scene(crate::scene::Scene),
 }
 impl Live {
-    fn load(p: &Path) -> Result<Self, String> {
+    pub fn load(p: &Path) -> Result<Self, String> {
         if ext(p) == "pkg" {
             return crate::scene::Scene::load(p).map(Self::Scene);
         }
@@ -124,6 +124,20 @@ impl Clip {
             total: 0,
             start: Instant::now(),
         };
+        // The coastal package has its own GPU renderer. Keep only its cover
+        // for browsing. The software scene is needed only with effects off.
+        if ext(p) == "pkg"
+            && crate::scene::Package::open(p).is_ok_and(|pkg| pkg.has_coast())
+            && let Ok(cover) = image::open(p.with_file_name("preview.jpg"))
+        {
+            let mut img = cover.thumbnail(720, 420).into_rgba8();
+            for px in img.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            clip.frames.push((1000, img));
+            clip.total = 1000;
+            return Ok(clip);
+        }
         if crate::bridge::is_project(p) {
             let mut img = image::open(p.with_file_name("cover.png"))
                 .or_else(|_| image::open(p.with_file_name("preview.jpg")))

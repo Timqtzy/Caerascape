@@ -1,6 +1,11 @@
 use image::{Rgba, RgbaImage};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
 type Result<T> = std::result::Result<T, String>;
 const W: usize = 1600;
 const H: usize = 900;
@@ -18,11 +23,14 @@ fn prepare_live() {
         if !pkg.is_file() || dir.join("resources.json").exists() {
             continue;
         }
-        let raw = fs::read(&pkg).unwrap();
+        let mut archive = Package::open(&pkg).unwrap();
         let mut manifest = serde_json::Map::new();
-        let mut entries: Vec<_> = package(&raw).unwrap().into_iter().collect();
-        entries.sort_by_key(|e| e.0);
-        for (i, (name, b)) in entries.into_iter().enumerate() {
+        let mut entries: Vec<_> = archive.entries.keys().cloned().collect();
+        entries.sort();
+        for (i, key) in entries.iter().enumerate() {
+            let name = key.as_str();
+            let bytes = archive.get(name).unwrap().unwrap();
+            let b = bytes.as_slice();
             let asset = if name.ends_with(".json") {
                 match serde_json::from_slice::<Value>(b) {
                     Ok(v) => v,
@@ -96,33 +104,109 @@ fn word(data: &[u8], i: usize) -> Result<usize> {
     let b = data.get(i..i + 4).ok_or("Incomplete package")?;
     Ok(u32::from_le_bytes(b.try_into().unwrap()) as usize)
 }
-pub(crate) fn package(data: &[u8]) -> Result<HashMap<&str, &[u8]>> {
-    if data.get(4..8) != Some(b"PKGV") {
-        return Err("Expected a Workshop PKG".into());
+// PKG offsets are relative to the end of the directory. Keep only that
+// directory in memory and seek directly to the assets needed for each layer.
+pub(crate) struct Package {
+    file: BufReader<File>,
+    entries: HashMap<String, (u64, usize)>,
+}
+
+impl Package {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let mut file = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+        let len = file.get_ref().metadata().map_err(|e| e.to_string())?.len();
+        let mut header = [0; 16];
+        file.read_exact(&mut header)
+            .map_err(|_| "Incomplete package")?;
+        if &header[4..8] != b"PKGV" {
+            return Err("Expected a Workshop PKG".into());
+        }
+        let count = word(&header, 12)?;
+        if count > 20000 {
+            return Err("Too many package entries".into());
+        }
+        let mut entries = HashMap::with_capacity(count);
+        let mut name_bytes = 0usize;
+        for _ in 0..count {
+            let mut size = [0; 4];
+            file.read_exact(&mut size)
+                .map_err(|_| "Incomplete package")?;
+            let n = u32::from_le_bytes(size) as usize;
+            if n > 4096 || name_bytes + n > 16 * 1024 * 1024 {
+                return Err("Package directory too large".into());
+            }
+            name_bytes += n;
+            let mut name = vec![0; n];
+            let mut span = [0; 8];
+            file.read_exact(&mut name)
+                .and_then(|_| file.read_exact(&mut span))
+                .map_err(|_| "Incomplete entry")?;
+            let name = String::from_utf8(name).map_err(|e| e.to_string())?;
+            entries.insert(name, (word(&span, 0)? as u64, word(&span, 4)?));
+        }
+        let start = file.stream_position().map_err(|e| e.to_string())?;
+        for (offset, size) in entries.values_mut() {
+            *offset += start;
+            if *offset + *size as u64 > len {
+                return Err("Invalid asset range".into());
+            }
+        }
+        Ok(Self { file, entries })
     }
-    let count = word(data, 12)?;
-    if count > 20000 {
-        return Err("Too many package entries".into());
+
+    pub(crate) fn has_coast(&self) -> bool {
+        self.entries
+            .contains_key("shaders/effects/shiokaze_ultra.frag")
+            && self.entries.contains_key("materials/shiokaze_wind.tex")
     }
-    let mut i = 16;
-    let mut entries = vec![];
-    for _ in 0..count {
-        let n = word(data, i)?;
-        i += 4;
-        let name = std::str::from_utf8(data.get(i..i + n).ok_or("Invalid entry")?)
+
+    // Stream raw RGBA atlases into GL without expanding the entire package.
+    pub(crate) fn raw_rgba(&mut self, name: &str) -> Result<(i32, i32, impl Read + '_)> {
+        let &(offset, size) = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("Missing {name}"))?;
+        let mut header = [0u8; 75];
+        if size < header.len() {
+            return Err(format!("Truncated {name}"));
+        }
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.file.read_exact(&mut header))
             .map_err(|e| e.to_string())?;
-        i += n;
-        entries.push((name, word(data, i)?, word(data, i + 4)?));
-        i += 8;
+        let w = word(&header, 63)?;
+        let h = word(&header, 67)?;
+        if &header[..4] != b"TEXV"
+            || &header[46..54] != b"TEXB0001"
+            || word(&header, 18)? != 0
+            || !(1..=8192).contains(&w)
+            || !(1..=8192).contains(&h)
+            || word(&header, 71)? != w * h * 4
+            || size < 75 + w * h * 4
+        {
+            return Err(format!("Invalid RGBA atlas {name}"));
+        }
+        Ok((
+            w as i32,
+            h as i32,
+            (&mut self.file).take((w * h * 4) as u64),
+        ))
     }
-    let mut files = HashMap::new();
-    for (name, x, n) in entries {
-        files.insert(
-            name,
-            data.get(i + x..i + x + n).ok_or("Invalid asset range")?,
-        );
+
+    pub(crate) fn get(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(&(offset, size)) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        if size > 256_000_000 {
+            return Err(format!("Asset exceeds 256 MB: {name}"));
+        }
+        let mut bytes = vec![0; size];
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.file.read_exact(&mut bytes))
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(Some(bytes))
     }
-    Ok(files)
 }
 pub(crate) fn texture(b: &[u8]) -> Result<RgbaImage> {
     if b.get(..4) != Some(b"TEXV") {
@@ -358,13 +442,10 @@ pub struct Scene {
 }
 impl Scene {
     pub fn load(path: &Path) -> Result<Self> {
-        if path.metadata().map_err(|e| e.to_string())?.len() > 256000000 {
-            return Err("Package too large".into());
-        }
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let files = package(&data)?;
-        let scene: Value = serde_json::from_slice(files.get("scene.json").ok_or("No scene.json")?)
-            .map_err(|e| e.to_string())?;
+        let mut files = Package::open(path)?;
+        let scene: Value =
+            serde_json::from_slice(&files.get("scene.json")?.ok_or("No scene.json")?)
+                .map_err(|e| e.to_string())?;
         let objects = scene["objects"].as_array().ok_or("Missing scene objects")?;
         let mut base = RgbaImage::from_pixel(W as _, H as _, Rgba([0, 0, 0, 255]));
         let mut flow = vec![Motion::default(); W * H];
@@ -409,7 +490,7 @@ impl Scene {
             if model.contains('/') || model.starts_with("AudioIcon") {
                 continue;
             }
-            let Some(raw) = files.get(format!("materials/{model}.tex").as_str()) else {
+            let Some(raw) = files.get(&format!("materials/{model}.tex"))? else {
                 continue;
             };
             let mut t = transform(objects, o, 0);
@@ -417,12 +498,13 @@ impl Scene {
             if sw * t.sx == 0. || sh * t.sy == 0. {
                 continue;
             }
-            let mut src = texture(raw).map_err(|e| format!("{model} · {e}"))?;
+            let mut src = texture(&raw).map_err(|e| format!("{model} · {e}"))?;
+            drop(raw);
             if let Some(mesh) = files
-                .get(format!("models/{model}_puppet.mdl").as_str())
+                .get(&format!("models/{model}_puppet.mdl"))?
                 .filter(|m| m.starts_with(b"MDLV0023"))
             {
-                src = puppet(mesh, &src, t)?;
+                src = puppet(&mesh, &src, t)?;
                 sw = 3840.;
                 sh = 2160.;
                 t = Transform {
@@ -449,8 +531,10 @@ impl Scene {
                                 .filter_map(|v| v.as_str())
                                 .find(|s| s.contains("masks/"))
                         })
-                        .and_then(|m| files.get(format!("materials/{m}.tex").as_str()))
-                        .and_then(|b| texture(b).ok());
+                        .map(|m| files.get(&format!("materials/{m}.tex")))
+                        .transpose()?
+                        .flatten()
+                        .and_then(|b| texture(&b).ok());
                     let k = if effect.contains("shine")
                         || effect.contains("pulse")
                         || effect.contains("caustics")
@@ -600,9 +684,68 @@ mod tests {
     use super::*;
     #[test]
     fn invalid() {
-        assert!(package(b"PKG").is_err());
+        let path = std::env::temp_dir().join(format!("caera-invalid-{}.pkg", std::process::id()));
+        std::fs::write(&path, b"PKG").unwrap();
+        assert!(Package::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
         assert!(texture(b"bad").is_err());
     }
+    #[test]
+    fn sparse_package_reads_only_requested_assets() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("caera-sparse-{}.pkg", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"\x08\0\0\0PKGV0025\x02\0\0\0").unwrap();
+        for (name, offset, len) in [
+            ("unused", 0u32, 300_000_000u32),
+            ("scene.json", 300_000_000, 2),
+        ] {
+            file.write_all(&(name.len() as u32).to_le_bytes()).unwrap();
+            file.write_all(name.as_bytes()).unwrap();
+            file.write_all(&offset.to_le_bytes()).unwrap();
+            file.write_all(&len.to_le_bytes()).unwrap();
+        }
+        file.seek(SeekFrom::Current(300_000_000)).unwrap();
+        file.write_all(b"{}").unwrap();
+        let mut package = Package::open(&path).unwrap();
+        assert_eq!(package.get("scene.json").unwrap().unwrap(), b"{}");
+        assert!(package.get("unused").is_err());
+        assert!(package.get("missing").unwrap().is_none());
+        drop(package);
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+        assert!(Package::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "set CAERASCAPE_TEST_PKG to a local scene package"]
+    fn render_local_package() {
+        let path = std::env::var_os("CAERASCAPE_TEST_PKG").unwrap();
+        let scene = Scene::load(Path::new(&path)).unwrap();
+        let mut first = blank();
+        let mut second = blank();
+        scene.frame(0., &mut first);
+        scene.frame(1., &mut second);
+        let colored = first
+            .pixels()
+            .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+            .count();
+        let changed = first
+            .pixels()
+            .zip(second.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("{colored} nonblack pixels, {changed} changed after one second");
+        assert!(colored > 0);
+        if let Some(path) = std::env::var_os("CAERASCAPE_TEST_FRAME_OUTPUT") {
+            use std::io::Write;
+            let mut file = File::create_new(path).unwrap();
+            file.write_all(first.as_raw()).unwrap();
+            file.write_all(second.as_raw()).unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "private local collection"]
     fn scenes() {
