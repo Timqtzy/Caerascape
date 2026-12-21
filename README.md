@@ -97,15 +97,27 @@ The per-user autostart entry points to the current executable. If you move it, r
 
 ### Windows GPU presentation
 
-On native Windows builds, the prepared Drunken Goddess Reflux panels scene can use a single-threaded Direct3D 11 renderer with DirectComposition. It uses the same director, interactions, sound cues and original BC3 artwork as the OpenGL path. The shaders are compiled at build time. The manager gets an 800 x 450 GPU-scaled preview only while requested. The desktop keeps its full resolution. This path requires a matching canvas, original texture companions and compatible scene settings. Additional effects, Bar mode, color filters, anti-aliasing, flip, VRAM guard, incompatible drivers and missing shaders fall back to OpenGL. Set `CAERASCAPE_GL=1` before starting the tray to compare renderers. Linux continues to use OpenGL.
+The Windows player can render the 14 prepared local projects through Direct3D 11 and DirectComposition. Scenes use the same layer graph, animation timing, particle simulation, audio input and scripts as the OpenGL renderer. The GPU renders textured meshes and effect passes and composites the full-resolution desktop. The prepared Reflux panels can also use the dedicated BC3 sprite path. For the two collection videos, Media Foundation supplies NV12 surfaces to a Direct3D video processor. This keeps decoded frames off the CPU during normal background playback. Manager previews and personalization snapshots can still request readback.
 
-Native OpenGL scenes use a double-buffered desktop window. Cover, Fit, horizontal flip and margin color are applied on the GPU. If direct presentation is unavailable, matching-size surfaces can use DirectComposition via D3D11 and WGL interop. Unsupported drivers, CPU image filters, imported images and video retain the existing bitmap path. Live previews request an 800 x 450 image over the manager's private pipes. Personalization can still request a full-resolution snapshot.
+The player can fall back to OpenGL or bitmap presentation for mismatched canvases, unsupported settings, missing shaders and device failures. This preserves playback when a driver does not support the direct path. Set `CAERASCAPE_GL=1` before starting the tray to compare renderers. Linux continues to use OpenGL.
+
+#### Build a private Windows shader pack
+
+Use the native Windows Rust toolchain with the prepared collection in Pictures/Wallpaper, Python 3, glslang and SPIRV-Cross. The developer script looks on PATH and in the local Khronos build directories under `target/khronos`. The conversion was tested with the Vulkan SDK 1.4.321.0 versions. Run from the repository root in PowerShell.
+
+```powershell
+./tools/Build-Direct3D.ps1 -RefreshShaders
+```
+
+This exports the linked GLSL pairs during the local collection tests, converts them to Shader Model 5 bytecode, and builds and validates the Windows executable. Generated shaders remain under `target` and are embedded only for builds using `CAERASCAPE_DX_PACK`. Keep these private builds local. Rebuild after changing the Rust toolchain, shader sources or scene combinations. Omit `-RefreshShaders` to reuse the prepared pack. Without a pack, ordinary Cargo builds retain the compatibility renderer, the dedicated sprite path and native Windows video. No external shader tools or Python are required for playback.
+
+For an isolated stress run, set `CAERASCAPE_DX_PACK` to the absolute path of `target/dx11`, `CAERASCAPE_AUDIT_ID` to one project ID, `CAERASCAPE_FRAME_CACHE` to 1 and `CAERASCAPE_SOAK` to a frame count. Run `cargo test --release --locked d3d_collection -- --ignored --nocapture`. The test plays a simulated 15 fps timeline without a frame timer. It reports total resident memory, peak working set, private commit and CPU time normalized to playback duration. Use the tray sampler for actual wall-clock CPU and private resident memory. GPU allocations, including shared system memory on integrated GPUs, are separate from these process counters.
 
 To diagnose driver issues, quit from the tray and set `CAERASCAPE_GDI=1` before launching to use the bitmap presenter. Use `CAERASCAPE_DCOMP=1` instead to try DirectComposition first. Leave both variables unset for automatic selection.
 
 ### Texture and shader memory
 
-The player uploads large, non-interlaced RGBA8 PNGs in 64-row strips at full resolution. Masks and images that need rescaling keep the existing conversion path. The preparation tool also saves eligible single-image BC3 textures from the original local TEX files alongside the PNGs. A matching `.bc3` file lets a compatible GPU sample the original compressed blocks without a new lossy encoding. The renderer checks the dimensions and a checksum covering both files. An edited PNG, missing companion, incompatible driver or invalid checksum falls back to the PNG. GPU and software BC3 interpolation can round slightly differently.
+The player uploads large, non-interlaced RGBA8 PNGs in 64-row strips at full resolution. OpenGL masks and images that need rescaling keep the existing conversion path. The preparation tool also saves eligible single-image BC3 textures from the original local TEX files alongside the PNGs. A matching `.bc3` file lets a compatible GPU sample the original compressed blocks without a new lossy encoding. The renderer checks the dimensions and a checksum covering both files. An edited PNG, missing companion, incompatible driver or invalid checksum falls back to the PNG. GPU and software BC3 interpolation can round slightly differently.
 
 To verify an existing prepared collection, point `CAERASCAPE_BC3_PACKAGE` to an original `<project ID>/scene.pkg` and run `cargo test --release --locked verify_original_blocks -- --ignored --nocapture`. By default this checks files only. Set `CAERASCAPE_WRITE_BC3=1` for that invocation to add missing companions for matching PNGs. The 39 matching textures in Drunken Goddess Reflux use about 76 MB of additional disk space. The companion files are optional and can be removed while the app is closed.
 
