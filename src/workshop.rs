@@ -13,13 +13,29 @@ pub struct Item {
     pub media: Option<PathBuf>,
     pub project: PathBuf,
 }
-pub fn default_roots() -> Vec<PathBuf> {
+pub const SUBSCRIPTIONS: &str =
+    "https://steamcommunity.com/my/myworkshopfiles/?appid=431960&browsefilter=mysubscriptions";
+
+#[derive(Default, PartialEq)]
+pub struct Steam {
+    pub libraries: Vec<PathBuf>,
+
+    changes: Vec<Option<std::time::SystemTime>>,
+}
+
+pub fn steam() -> Steam {
     let mut dirs = Vec::new();
     if let Some(base) = std::env::var_os("ProgramFiles(x86)") {
         dirs.push(PathBuf::from(base).join("Steam"));
     }
     if let Some(home) = std::env::var_os("HOME") {
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+            dirs.push(PathBuf::from(data).join("Steam"));
+        }
         for part in [
+            ".steam/root",
+            ".var/app/com.valvesoftware.Steam/data/Steam",
+            "snap/steam/common/.local/share/Steam",
             ".local/share/Steam",
             ".steam/steam",
             ".var/app/com.valvesoftware.Steam/.local/share/Steam",
@@ -27,26 +43,100 @@ pub fn default_roots() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(&home).join(part));
         }
     }
-    let mut roots = vec![];
-    for dir in dirs {
+    discover(dirs)
+}
+
+fn discover(dirs: Vec<PathBuf>) -> Steam {
+    let mut libraries = std::collections::BTreeSet::new();
+    for dir in dirs
+        .into_iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
         let apps = dir.join("steamapps");
-        roots.push(apps.join("workshop/content/431960"));
-        if let Ok(vdf) = fs::read_to_string(apps.join("libraryfolders.vdf")) {
+        if apps.is_dir() {
+            libraries.insert(apps.clone());
+        }
+        for file in [
+            apps.join("libraryfolders.vdf"),
+            dir.join("config/libraryfolders.vdf"),
+        ] {
+            let Ok(vdf) = fs::read_to_string(file) else {
+                continue;
+            };
             for line in vdf.lines() {
                 let mut fields = line.split('"');
                 if fields.nth(1) == Some("path")
                     && let Some(path) = fields.nth(1)
                 {
                     let base = PathBuf::from(path.replace(r"\\", r"\"));
-                    if base.is_absolute() {
-                        roots.push(base.join("steamapps/workshop/content/431960"));
+                    if base.is_absolute()
+                        && let Ok(apps) = base.join("steamapps").canonicalize()
+                    {
+                        libraries.insert(apps);
                     }
                 }
             }
         }
     }
-    roots
+    let mut steam = Steam::default();
+    steam
+        .changes
+        .push(local_root().metadata().and_then(|m| m.modified()).ok());
+    for apps in libraries {
+        let content = apps.join("workshop/content/431960");
+        for path in [&content, &apps.join("workshop/appworkshop_431960.acf")] {
+            steam
+                .changes
+                .push(path.metadata().and_then(|m| m.modified()).ok());
+        }
+        steam.libraries.push(content);
+    }
+    steam
 }
+
+pub fn local_root() -> PathBuf {
+    crate::media::data_dir().join("Workshop")
+}
+
+// Keep only item IDs. Saved Steam pages can contain private account information.
+pub fn subscription_ids(input: &str) -> std::collections::BTreeSet<u64> {
+    let links = regex::Regex::new(
+        r#"(?i)/(?:sharedfiles|workshop)/filedetails/\?id=([0-9]+)(?:[&#"'\s<]|$)"#,
+    )
+    .unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for link in links.captures_iter(input) {
+        if let Ok(id) = link[1].parse::<u64>()
+            && id > 0
+        {
+            ids.insert(id);
+        }
+    }
+    if !input.contains('<') {
+        for token in input.split(|c: char| c.is_whitespace() || c == ',') {
+            if let Ok(id) = token.parse::<u64>()
+                && id > 0
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+pub fn read_subscriptions(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut input = String::new();
+    fs::File::open(path)?
+        .take(16_777_217)
+        .read_to_string(&mut input)?;
+    if input.len() > 16_777_216 {
+        return Err(std::io::Error::other("Subscription file exceeds 16 MiB"));
+    }
+    Ok(input)
+}
+
 pub fn root(folder: &Path) -> Option<PathBuf> {
     for rel in [
         "steamapps/workshop/content/431960",
@@ -88,10 +178,12 @@ fn local(folder: &Path, s: &str) -> Option<PathBuf> {
     }
 }
 fn parse(dir: &Path) -> Option<Item> {
-    let id = dir.file_name()?.to_str()?.to_owned();
-    if id.parse::<u64>().is_err() {
-        return None;
-    }
+    let folder = dir.file_name()?.to_str()?;
+    let id = if folder.parse::<u64>().is_ok() {
+        folder.to_owned()
+    } else {
+        format!("local:{}", dir.canonicalize().ok()?.display())
+    };
     let project = dir.join("project.json");
     if project.metadata().ok()?.len() > 4_000_000 {
         return None;
@@ -122,7 +214,7 @@ fn parse(dir: &Path) -> Option<Item> {
     });
     Some(Item {
         title: if field("title").is_empty() {
-            id.clone()
+            folder.to_owned()
         } else {
             field("title").to_string()
         },
@@ -145,20 +237,21 @@ pub fn portable() -> Vec<PathBuf> {
         .into_iter()
         .collect()
 }
+#[cfg(test)]
 pub fn scan(extra: &[PathBuf]) -> Vec<Item> {
+    scan_roots(&steam().libraries, &[extra, &portable()].concat())
+}
+
+pub fn scan_roots(roots: &[PathBuf], extra: &[PathBuf]) -> Vec<Item> {
     let mut items = std::collections::BTreeMap::new();
-    for root in default_roots()
-        .into_iter()
-        .chain(extra.iter().cloned())
-        .chain(portable())
-    {
+    for root in roots.iter().chain(extra) {
         let mut add = |path: &Path| {
             if let Some(i) = parse(path) {
                 items.insert(i.id.clone(), i);
             }
         };
         if root.join("project.json").is_file() {
-            add(&root);
+            add(root);
         } else if let Ok(dirs) = fs::read_dir(root) {
             for d in dirs.flatten() {
                 add(&d.path());
@@ -205,4 +298,82 @@ fn installed() {
             14
         );
     }
+}
+
+#[test]
+fn steam_library_download_and_removal() {
+    let temp = std::env::temp_dir().join(format!("caerascape-steam-{}", std::process::id()));
+    let client = temp.join("Steam");
+    let second = temp.join("External Library");
+    let apps = second.join("steamapps");
+    fs::create_dir_all(client.join("config")).unwrap();
+    fs::create_dir_all(client.join("steamapps")).unwrap();
+    fs::create_dir_all(&apps).unwrap();
+    let vdf = format!("\t\"path\"\t\t\"{}\"\n", second.display());
+    fs::write(client.join("config/libraryfolders.vdf"), &vdf).unwrap();
+    let check = || discover(vec![client.clone(), client.clone()]);
+    let empty = check();
+    assert_eq!(empty.libraries.len(), 2);
+
+    fs::write(client.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+    assert!(check() == empty);
+
+    let installed = check();
+
+    let content = apps.join("workshop/content/431960");
+    let item = content.join("987654321012");
+    fs::create_dir_all(&item).unwrap();
+    fs::write(
+        item.join("project.json"),
+        r#"{"title":"Ocean","type":"Video","file":"clip.mp4"}"#,
+    )
+    .unwrap();
+    fs::write(item.join("clip.mp4"), []).unwrap();
+    let downloaded = check();
+    assert!(downloaded != installed);
+    let ocean = |steam: &Steam| {
+        scan_roots(&steam.libraries, &[])
+            .into_iter()
+            .find(|i| i.id == "987654321012")
+    };
+    assert!(ocean(&downloaded).unwrap().media.is_some());
+    fs::remove_dir_all(item).unwrap();
+    fs::write(apps.join("workshop/appworkshop_431960.acf"), "").unwrap();
+    let removed = check();
+    assert!(removed != downloaded);
+    assert!(ocean(&removed).is_none());
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn import_workshop_links() {
+    let page = r#"<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1234&amp;x=1"> 999 </a>
+    <a href="/workshop/filedetails/?id=1234">Duplicate</a>
+    <a href="/sharedfiles/filedetails/?id=4567">Another</a>"#;
+    assert_eq!(subscription_ids(page), [1234, 4567].into());
+    assert_eq!(
+        subscription_ids("1234, 1234\n4567 0 -4 9999999999999999999999999"),
+        [1234, 4567].into()
+    );
+    assert!(
+        subscription_ids("https://steamcommunity.com/my/myworkshopfiles/?appid=431960").is_empty()
+    );
+}
+
+#[test]
+fn standalone_project_without_steam() {
+    let root = std::env::temp_dir().join(format!("caerascape-local-{}", std::process::id()));
+    let dir = root.join("Sunrise by the lake");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("project.json"),
+        r#"{"file":"lake.png","type":"Image"}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("lake.png"), []).unwrap();
+    let items = scan_roots(&[], std::slice::from_ref(&root));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Sunrise by the lake");
+    assert_eq!(items[0].media, Some(dir.join("lake.png")));
+    fs::remove_dir_all(root).unwrap();
 }
