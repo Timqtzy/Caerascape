@@ -213,6 +213,17 @@ fn packed_normals_preserve_flat_regions() {
     assert_eq!(rgb.get_pixel(0, 0).0, [127, 129, 255, 97]);
 }
 
+pub fn texture_size(w: u32, h: u32) -> (u32, u32) {
+    let limit =
+        crate::preferences::CURRENT.with_borrow(|v| [u32::MAX, 2048, 1024][v.texture.min(2)]);
+    if w.max(h) <= limit {
+        return (w, h);
+    }
+    let scale = limit as f64 / w.max(h) as f64;
+    let scaled = |n: u32| (n as f64 * scale).round().max(1.) as u32;
+    (scaled(w), scaled(h))
+}
+
 pub fn load_normal(gpu: &mut Gpu, dir: &Path, d: &V, name: &str) -> R<Tex> {
     if let Some(&t) = gpu.pool.get(name) {
         return Ok(t);
@@ -294,15 +305,9 @@ pub fn load(gpu: &mut Gpu, dir: &Path, d: &V, name: &str) -> R<Tex> {
         };
         image::RgbaImage::from_pixel(1, 1, image::Rgba([c, c, c, 255]))
     };
-    let limit =
-        crate::preferences::CURRENT.with_borrow(|v| [u32::MAX, 2048, 1024][v.texture.min(2)]);
-    let img = if img.width().max(img.height()) > limit {
-        let scale = limit as f64 / img.width().max(img.height()) as f64;
-        image::imageops::thumbnail(
-            &img,
-            (img.width() as f64 * scale).round().max(1.) as u32,
-            (img.height() as f64 * scale).round().max(1.) as u32,
-        )
+    let (w, h) = texture_size(img.width(), img.height());
+    let img = if img.dimensions() != (w, h) {
+        image::imageops::thumbnail(&img, w, h)
     } else {
         img
     };

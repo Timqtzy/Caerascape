@@ -7,6 +7,7 @@ use std::{
 pub type Pointer = (i32, i32, bool);
 #[derive(Default)]
 pub struct Feed {
+    pub native: bool,
     #[cfg(windows)]
     pub notice: Option<String>,
     pub latest: Option<eframe::egui::ColorImage>,

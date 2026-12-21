@@ -285,7 +285,40 @@ pub struct Scene {
 }
 impl Scene {
     pub fn open(g: &mut Gpu, dir: &Path) -> R<Self> {
-        let mut d = json(&dir.join("resources.json"))?;
+        Self::from_resources(g, dir, json(&dir.join("resources.json"))?)
+    }
+
+    pub fn open_coast(g: &mut Gpu, path: &Path) -> R<Self> {
+        let mut pkg = crate::scene::Package::open(path)?;
+        if !pkg.has_coast() {
+            return Err("Unsupported scene effect".into());
+        }
+        let mut resources = serde_json::json!({});
+        for name in [
+            "scene.json",
+            "models/shiokaze_coast.json",
+            "materials/shiokaze_coast.json",
+            "effects/shiokaze/effect.json",
+            "materials/effects/shiokaze.json",
+            "shaders/effects/shiokaze_ultra.vert",
+            "shaders/effects/shiokaze_ultra.frag",
+        ] {
+            let bytes = pkg.get(name)?.ok_or_else(|| format!("Missing {name}"))?;
+            resources[name] = if name.ends_with(".json") {
+                serde_json::from_slice(&bytes).map_err(err)?
+            } else {
+                V::String(String::from_utf8(bytes).map_err(err)?)
+            };
+        }
+        for suffix in ["coast", "wind", "drift", "tide", "zones", "signs", "quay"] {
+            let key = format!("shiokaze_{suffix}");
+            let (w, h, reader) = pkg.raw_rgba(&format!("materials/{key}.tex"))?;
+            g.upload_rgba(&key, reader, w, h)?;
+        }
+        Self::from_resources(g, path.parent().ok_or("No project folder")?, resources)
+    }
+
+    fn from_resources(g: &mut Gpu, dir: &Path, mut d: V) -> R<Self> {
         let mut project = json(&dir.join("project.json"))?;
         crate::preferences::CURRENT.with_borrow(|p| {
             if let Some(values) = p.props.as_object() {
@@ -352,16 +385,15 @@ impl Scene {
         let objs = arr(&d["scene.json"]["objects"]);
         let mut layers = vec![];
         let mut music = None;
-        let pkg = if objs.iter().any(|o| !o["text"].is_null())
+        let mut files = if objs.iter().any(|o| !o["text"].is_null())
             && !d
                 .as_object()
                 .is_some_and(|m| m.keys().any(|k| k.starts_with("fonts/")))
         {
-            std::fs::read(dir.join("scene.pkg")).unwrap_or_default()
+            crate::scene::Package::open(&dir.join("scene.pkg")).ok()
         } else {
-            vec![]
+            None
         };
-        let files = crate::scene::package(&pkg).unwrap_or_default();
         // A clock may use the same multi-megabyte typeface for every label.
         let mut fonts: HashMap<&str, FontArc> = HashMap::new();
         for (i, o) in objs.iter().enumerate() {
@@ -387,8 +419,11 @@ impl Scene {
                         .and_then(|bytes| FontArc::try_from_vec(bytes).ok())
                         .or_else(|| {
                             files
+                                .as_mut()?
                                 .get(string(&o["font"]))
-                                .and_then(|b| FontArc::try_from_vec(b.to_vec()).ok())
+                                .ok()
+                                .flatten()
+                                .and_then(|b| FontArc::try_from_vec(b).ok())
                         })
                         .or_else(|| {
                             [

@@ -78,21 +78,118 @@ mod platform {
 }
 #[cfg(target_os = "linux")]
 mod platform {
+    use glow::HasContext;
     use khronos_egl as egl;
-    pub struct Surface(
-        egl::DynamicInstance<egl::EGL1_5>,
-        egl::Display,
-        egl::Surface,
-        egl::Context,
-    );
+    use std::{ffi::c_void, rc::Rc};
+
+    type Egl = egl::DynamicInstance<egl::EGL1_5>;
+    pub struct Surface(Rc<Egl>, egl::Display, egl::Surface, egl::Context);
+
+    // EGL_EXT_device_enumeration is not wrapped by khronos-egl. The returned
+    // device handles are valid only while the client library stays loaded.
+    fn devices(api: &Egl) -> Vec<*mut c_void> {
+        let Ok(ext) = api.query_string(None, egl::EXTENSIONS) else {
+            return vec![];
+        };
+        let ext = ext.to_string_lossy();
+        let has = |name| ext.split_ascii_whitespace().any(|e| e == name);
+        if !has("EGL_EXT_platform_device")
+            || !(has("EGL_EXT_device_base") || has("EGL_EXT_device_enumeration"))
+        {
+            return vec![];
+        }
+        let Some(proc) = api.get_proc_address("eglQueryDevicesEXT") else {
+            return vec![];
+        };
+        type Query = unsafe extern "system" fn(i32, *mut *mut c_void, *mut i32) -> egl::Boolean;
+        // Signature from PFNEGLQUERYDEVICESEXTPROC in EGL/eglext.h.
+        let query: Query = unsafe { std::mem::transmute(proc) };
+        let mut count = 0;
+        if unsafe { query(0, std::ptr::null_mut(), &mut count) } != egl::TRUE || count <= 0 {
+            return vec![];
+        }
+        let mut ids = vec![std::ptr::null_mut(); count as usize];
+        if unsafe { query(count, ids.as_mut_ptr(), &mut count) } != egl::TRUE {
+            return vec![];
+        }
+        ids.truncate(count.max(0) as usize);
+        ids.retain(|id| !id.is_null());
+        ids
+    }
+
     impl Surface {
         pub fn open() -> Result<(Self, glow::Context), String> {
+            let api = Rc::new(unsafe { Egl::load_required() }.map_err(|e| e.to_string())?);
+            let default = unsafe { api.get_display(egl::DEFAULT_DISPLAY) };
+            let first = default
+                .ok_or_else(|| "No EGL display".to_owned())
+                .and_then(|d| Self::create(&api, d));
+            // Respect the desktop's GPU choice and explicit software overrides.
+            if first.as_ref().is_ok_and(|(_, gl)| !software(gl)) {
+                return first;
+            }
+            let report = std::env::args_os().nth(1).as_deref()
+                == Some(std::ffi::OsStr::new("--engine-status"));
+            if report {
+                match &first {
+                    Ok((_, gl)) => eprintln!("EGL default display · {}", renderer(gl)),
+                    Err(e) => eprintln!("EGL default display · {e}"),
+                }
+            }
+            if std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            }) {
+                if report {
+                    eprintln!("LIBGL_ALWAYS_SOFTWARE explicitly requests CPU rendering.");
+                }
+                return first;
+            }
+
+            // A window-system EGL display can silently select llvmpipe even
+            // with a usable NVIDIA device. Our pbuffer needs no Wayland window.
+            const PLATFORM_DEVICE_EXT: egl::Enum = 0x313F;
+            let mut fallback = first;
+            let ids = devices(&api);
+            if report && ids.is_empty() {
+                eprintln!("EGL reported no directly accessible devices.");
+            }
+            for (index, device) in ids.into_iter().enumerate() {
+                // Only handles returned by this EGL instance are passed here.
+                let candidate = unsafe {
+                    api.get_platform_display(PLATFORM_DEVICE_EXT, device, &[egl::ATTRIB_NONE])
+                }
+                .map_err(|e| format!("EGL display error {e:?}"))
+                .and_then(|display| {
+                    if Some(display) == default {
+                        return Err("Same as default display".into());
+                    }
+                    Self::create(&api, display)
+                });
+                if report {
+                    match &candidate {
+                        Ok((_, gl)) => eprintln!("EGL device {index} · {}", renderer(gl)),
+                        Err(e) => eprintln!("EGL device {index} · {e}"),
+                    }
+                }
+                let Ok(candidate) = candidate else { continue };
+                if !software(&candidate.1) {
+                    return Ok(candidate);
+                }
+                if fallback.is_err() {
+                    fallback = Ok(candidate);
+                }
+            }
+            // An unsuccessful probe may have displaced the original context.
+            let (surface, gl) = fallback?;
+            if api.get_current_context() != Some(surface.3) {
+                api.make_current(surface.1, Some(surface.2), Some(surface.2), Some(surface.3))
+                    .map_err(|e| format!("Restoring EGL context: {e:?}"))?;
+            }
+            Ok((surface, gl))
+        }
+
+        fn create(api: &Rc<Egl>, d: egl::Display) -> Result<(Self, glow::Context), String> {
             unsafe {
-                let api = egl::DynamicInstance::<egl::EGL1_5>::load_required()
-                    .map_err(|e| e.to_string())?;
-                let d = api
-                    .get_display(egl::DEFAULT_DISPLAY)
-                    .ok_or("No EGL display")?;
                 let err = |e: egl::Error| format!("EGL {e:?}");
                 api.initialize(d).map_err(err)?;
                 api.bind_api(egl::OPENGL_API).map_err(err)?;
@@ -125,20 +222,47 @@ mod platform {
                             egl::NONE,
                         ],
                     )
-                    .map_err(err)?;
+                    .map_err(|e| {
+                        let _ = api.destroy_surface(d, s);
+                        err(e)
+                    })?;
+                let surface = Self(api.clone(), d, s, c);
                 api.make_current(d, Some(s), Some(s), Some(c))
                     .map_err(err)?;
                 let gl = glow::Context::from_loader_function(|n| {
                     api.get_proc_address(n)
                         .map_or(std::ptr::null(), |f| f as *const _)
                 });
-                Ok((Self(api, d, s, c), gl))
+                Ok((surface, gl))
             }
         }
     }
+
+    fn renderer(gl: &glow::Context) -> String {
+        unsafe { gl.get_parameter_string(glow::RENDERER) }
+    }
+
+    fn software(gl: &glow::Context) -> bool {
+        super::super::software_renderer(&renderer(gl))
+    }
+
+    #[test]
+    #[ignore = "requires EGL with OpenGL 3.3"]
+    fn dropping_previous_context_keeps_replacement_current() -> Result<(), String> {
+        let (old, _) = Surface::open()?;
+        let (new, gl) = Surface::create(&old.0, old.1)?;
+        drop(old);
+        assert_eq!(new.0.get_current_context(), Some(new.3));
+        assert!(!renderer(&gl).is_empty());
+        Ok(())
+    }
+
     impl Drop for Surface {
         fn drop(&mut self) {
-            let _ = self.0.make_current(self.1, None, None, None);
+            // Dropping a rejected candidate must not unbind the selected GPU.
+            if self.0.get_current_context() == Some(self.3) {
+                let _ = self.0.make_current(self.1, None, None, None);
+            }
             let _ = self.0.destroy_surface(self.1, self.2);
             let _ = self.0.destroy_context(self.1, self.3);
             // The same EGL display can be in use by another monitor.
