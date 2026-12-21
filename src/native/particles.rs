@@ -98,7 +98,26 @@ impl System {
             let normal = fx::load_normal(g, dir, d, m["textures"][1].as_str().unwrap_or(key))?;
             let fragment = "#version 330 core\nin vec2 uv;out vec4 pixel;uniform sampler2D g_Texture0;uniform sampler2D g_Texture1;uniform vec4 tint;
  void main(){vec2 p=gl_FragCoord.xy/vec2(textureSize(g_Texture0,0));vec4 n=texture(g_Texture1,uv);vec2 delta=n.rg*2.-1.;float a=smoothstep(.03,.55,length(delta))*n.a;vec2 q=p+delta*vec2(.006,.01);pixel=vec4(texture(g_Texture0,q).rgb+0.06*max(0.,delta.y),a*tint.a);}";
-            let shader=g.shader("#version 330 core\nin vec2 a_Position;in vec2 a_TexCoord;out vec2 uv;void main(){gl_Position=vec4(a_Position,0,1);uv=a_TexCoord;}", fragment)?;
+            let single = || {
+                g.shader("#version 330 core\nin vec2 a_Position;in vec2 a_TexCoord;out vec2 uv;void main(){gl_Position=vec4(a_Position,0,1);uv=a_TexCoord;}", fragment)
+            };
+            #[cfg(windows)]
+            let shader = if child.is_none()
+                && (g.dx.is_some()
+                    || cfg!(test) && std::env::var_os("CAERASCAPE_EXPORT_GLSL").is_some())
+            {
+                // Preserve each droplet's opacity in the vertex data. The
+                // background is captured once before drawing the whole system.
+                let batch = fragment
+                    .replace("uniform vec4 tint;", "in vec4 color;")
+                    .replace("tint.a", "color.a");
+                let batched = g.shader(gpu::BLIT_V, &batch)?;
+                if g.dx.is_some() { batched } else { single()? }
+            } else {
+                single()?
+            };
+            #[cfg(not(windows))]
+            let shader = single()?;
             Some((shader, normal))
         } else {
             None
@@ -231,6 +250,40 @@ impl System {
                     .transform_point2(Vec2::from_array(s.mouse) * Vec2::new(3840., 2160.));
             }
         }
+        #[cfg(windows)]
+        let refracted = if self.child.is_none() {
+            self.refraction.as_ref().and_then(|(shader, normal)| {
+                Some((g.dx.as_ref()?, shader.dx.as_ref()?, [capture?, *normal]))
+            })
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let is_batched = refracted.is_some();
+        #[cfg(not(windows))]
+        let is_batched = false;
+        let flush = |vertices: &[[f32; 8]]| {
+            if vertices.is_empty() {
+                return;
+            }
+            #[cfg(windows)]
+            if let Some((dx, prog, inputs)) = refracted {
+                dx.draw(
+                    prog,
+                    &inputs,
+                    Some(g.screen),
+                    g.screen,
+                    &[],
+                    &[],
+                    Some(vertices),
+                    1,
+                    [1.; 4],
+                    None,
+                );
+                return;
+            }
+            g.sprites(self.texture, vertices, self.add);
+        };
         let mut batch = [[0.; 8]; 6 * 64];
         let mut used = 0;
         let tex = self.texture;
@@ -446,32 +499,37 @@ impl System {
                             v[2] = (v[2] + (r(15) * count).floor()) / count;
                         }
                     }
-                    g.draw(
-                        shader,
-                        &[background, *normal],
-                        g.screen,
-                        &vertices,
-                        &[],
-                        1,
-                        c,
-                        None,
-                    )
+                    if !is_batched {
+                        g.draw(
+                            shader,
+                            &[background, *normal],
+                            g.screen,
+                            &vertices,
+                            &[],
+                            1,
+                            c,
+                            None,
+                        );
+                        continue;
+                    }
                 } else if self.child.is_some() {
-                    g.paint(self.texture, &vertices, &[], c, self.add)
-                } else {
+                    g.paint(self.texture, &vertices, &[], c, self.add);
+                    continue;
+                }
+                {
                     for j in [0, 1, 2, 2, 1, 3] {
                         let [x, y, u, v] = vertices[j];
                         batch[used] = [x, y, u, v, c[0], c[1], c[2], c[3]];
                         used += 1;
                     }
                     if used == batch.len() {
-                        g.sprites(self.texture, &batch, self.add);
+                        flush(&batch);
                         used = 0;
                     }
                 }
             }
         }
-        g.sprites(self.texture, &batch[..used], self.add);
+        flush(&batch[..used]);
         if let Some(system) = &mut self.independent {
             system.draw(g, o, tr, s)?;
         }

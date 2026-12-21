@@ -1,6 +1,6 @@
 //! Native sticker stage. Only local image assets are loaded.
 use super::*;
-use image::AnimationDecoder;
+use gif::DisposalMethod;
 const CLIPS: [&str; 20] = [
     "Femme1", "Femme2", "Femme3", "Femme4", "Femme5", "Double", "Femme6", "Femme7", "Femme8",
     "Femme10", "Femme11", "Femme12", "Femme13", "Loop", "Cups", "Femme17", "Femme18", "Femme16",
@@ -8,7 +8,11 @@ const CLIPS: [&str; 20] = [
 ];
 struct Sticker {
     index: usize,
-    frames: image::Frames<'static>,
+    frames: gif::Decoder<std::io::BufReader<std::fs::File>>,
+    palette: Vec<u8>,
+    pixels: image::RgbaImage,
+    previous: Vec<u8>,
+    dispose: Option<(DisposalMethod, usize, usize, usize, usize)>,
     until: f32,
     texture: Option<Tex>,
 }
@@ -16,40 +20,91 @@ impl Sticker {
     fn open(dir: &Path, i: usize, now: f32) -> R<Self> {
         let f =
             std::fs::File::open(dir.join("art").join(format!("{}.gif", CLIPS[i]))).map_err(err)?;
-        let decoder =
-            image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).map_err(err)?;
-        use image::ImageDecoder;
-        if decoder.dimensions() != (480, 480) {
+        let frames = gif::Decoder::new(std::io::BufReader::new(f)).map_err(err)?;
+        if (frames.width(), frames.height()) != (480, 480) {
             return Err("Unexpected sticker dimensions".into());
         }
         Ok(Self {
             index: i,
-            frames: decoder.into_frames(),
+            palette: frames.global_palette().unwrap_or_default().to_vec(),
+            frames,
+            pixels: image::RgbaImage::new(480, 480),
+            previous: vec![],
+            dispose: None,
             until: now,
             texture: None,
         })
+    }
+    // Composite palette indices directly into the reusable canvas. Most
+    // frames only change a subrectangle and never need a previous image.
+    fn advance(&mut self) -> R<Option<u16>> {
+        let Some(frame) = self.frames.read_next_frame().map_err(err)? else {
+            return Ok(None);
+        };
+        let (x, y, w, h) = (
+            frame.left as usize,
+            frame.top as usize,
+            frame.width as usize,
+            frame.height as usize,
+        );
+        if w == 0 || h == 0 || x + w > 480 || y + h > 480 || frame.buffer.len() != w * h {
+            return Err("Invalid GIF frame bounds".into());
+        }
+        let bytes: &mut [u8] = self.pixels.as_mut();
+        match self.dispose.take() {
+            Some((DisposalMethod::Background, left, top, width, height)) => {
+                for row in top..top + height {
+                    let offset = (row * 480 + left) * 4;
+                    bytes[offset..offset + width * 4].fill(0);
+                }
+            }
+            Some((DisposalMethod::Previous, ..)) => bytes.copy_from_slice(&self.previous),
+            _ => {}
+        }
+        if frame.dispose == DisposalMethod::Previous {
+            self.previous.resize(bytes.len(), 0);
+            self.previous.copy_from_slice(bytes);
+        }
+        self.dispose = Some((frame.dispose, x, y, w, h));
+        let palette = frame.palette.as_deref().unwrap_or(&self.palette);
+        let mut lut = [[0u8; 4]; 256];
+        for (out, c) in lut.iter_mut().zip(palette.chunks_exact(3)) {
+            *out = [c[0], c[1], c[2], 255];
+        }
+        let transparent = frame.transparent.map_or(256, usize::from);
+        for (j, indices) in frame.buffer.chunks_exact(w).enumerate() {
+            let start = ((y + j) * 480 + x) * 4;
+            for (dst, &index) in bytes[start..start + w * 4].chunks_exact_mut(4).zip(indices) {
+                if index as usize != transparent {
+                    dst.copy_from_slice(&lut[index as usize]);
+                }
+            }
+        }
+        Ok(Some(frame.delay))
     }
     fn tick(&mut self, g: &mut Gpu, dir: &Path, key: &str, now: f32) -> R<Tex> {
         if self.until < now - 0.5 {
             self.until = now;
         }
-        let mut latest = None;
+        let mut changed = false;
         for _ in 0..24 {
             if self.until > now {
                 break;
             }
-            let Some(f) = self.frames.next() else {
+            if let Some(delay) = self.advance()? {
+                self.until += if delay <= 1 {
+                    0.1
+                } else {
+                    delay as f32 * 10. * 0.001
+                };
+                changed = true;
+            } else {
                 *self = Self::open(dir, self.index, self.until)?;
-                continue;
-            };
-            let frame = f.map_err(err)?;
-            let (n, d) = frame.delay().numer_denom_ms();
-            let ms = n as f32 / d as f32;
-            self.until += if ms <= 10. { 0.1 } else { ms * 0.001 };
-            latest = Some(frame.into_buffer());
+                changed = false;
+            }
         }
-        if let Some(img) = latest {
-            self.texture = Some(g.image(key, &img, false)?);
+        if changed {
+            self.texture = Some(g.image(key, &self.pixels, false)?);
         }
         self.texture.ok_or("Missing sticker frame".into())
     }
@@ -233,13 +288,17 @@ fn new_sticker_controls() -> R<()> {
     let mut g = Gpu::open()?;
     let dir = &crate::folders::fixtures().join("Collection/3855712186");
     let mut stage = Shelf::open(&mut g, dir)?;
+    exercise_controls(&mut g, &mut stage)
+}
+#[cfg(test)]
+pub(super) fn exercise_controls(g: &mut Gpu, stage: &mut Shelf) -> R<()> {
     let mut s = State::default();
     for (x, y, down) in [(0.5, 0.55, true), (0.6, 0.6, true), (0.6, 0.6, false)] {
         s.prev = s.mouse;
         s.mouse = [x, y];
         s.down = down;
         s.time += 0.066;
-        stage.draw(&mut g, &s)?;
+        stage.draw(g, &s)?;
     }
     assert!((stage.pos[1][0] - 0.6).abs() < 0.001);
     assert_eq!(stage.sprites[1].index, 0);
@@ -247,14 +306,14 @@ fn new_sticker_controls() -> R<()> {
         for down in [true, false] {
             s.down = down;
             s.time += 0.067;
-            stage.draw(&mut g, &s)?;
+            stage.draw(g, &s)?;
         }
         assert_eq!(stage.sprites[1].index, i % CLIPS.len());
     }
     assert!(stage.rhythm.is_some());
     s.mouse = [0.5 + 0.17 / 1.778, 0.07];
     s.down = true;
-    stage.draw(&mut g, &s)?;
+    stage.draw(g, &s)?;
     assert_eq!(stage.sprites[1].index, 18);
     s.down = false;
     s.dt = 1. / 15.;
@@ -262,9 +321,33 @@ fn new_sticker_controls() -> R<()> {
     for i in 0..160 {
         s.time += s.dt;
         s.spectrum = [[if i % 8 == 0 { 0.9 } else { 0.01 }; 128]; 2];
-        stage.draw(&mut g, &s)?;
+        stage.draw(g, &s)?;
     }
     assert_ne!(stage.pos[1], origin);
     assert_eq!(g.pool.len(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "private sticker frames"]
+fn sticker_pixels() -> R<()> {
+    use image::AnimationDecoder;
+    let dir = crate::folders::fixtures().join("Collection/3855712186");
+    for (i, name) in CLIPS.iter().enumerate() {
+        let mut sticker = Sticker::open(&dir, i, 0.)?;
+        let f = std::fs::File::open(dir.join("art").join(format!("{name}.gif"))).map_err(err)?;
+        let reference =
+            image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).map_err(err)?;
+        for (j, frame) in reference.into_frames().enumerate() {
+            let frame = frame.map_err(err)?;
+            let delay = sticker.advance()?.ok_or("Missing frame")?;
+            assert_eq!(u32::from(delay) * 10, frame.delay().numer_denom_ms().0);
+            assert!(
+                frame.buffer() == &sticker.pixels,
+                "{name} frame {j} differs"
+            );
+        }
+        assert!(sticker.advance()?.is_none());
+    }
     Ok(())
 }

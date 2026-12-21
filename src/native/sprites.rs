@@ -1,5 +1,6 @@
 //! Single-threaded D3D11 renderer for textured quads.
 use super::*;
+pub(super) mod pipeline;
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -19,10 +20,10 @@ struct Texture {
     w: u32,
     h: u32,
 }
-struct Device {
+pub(super) struct Device {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    chain: IDXGISwapChain1,
+    pub(super) chain: IDXGISwapChain1,
     window: IDCompositionTarget,
     _visual: IDCompositionVisual,
     composition: IDCompositionDevice,
@@ -60,6 +61,17 @@ impl Device {
             )?;
             let dev = dev.unwrap();
             let ctx = ctx.unwrap();
+            Self::from_device(hwnd, width, height, dev, ctx)
+        }
+    }
+    pub(super) fn from_device(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dev: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+    ) -> WinResult<Self> {
+        unsafe {
             #[cfg(test)]
             sample("device");
             let dx: IDXGIDevice = dev.cast()?;
@@ -287,7 +299,7 @@ impl Device {
         }
         Ok(())
     }
-    fn present(&self) -> WinResult<()> {
+    pub(super) fn present(&self) -> WinResult<()> {
         unsafe { self.chain.Present(0, DXGI_PRESENT(0)).ok() }
     }
 }
@@ -509,9 +521,14 @@ impl Preview {
 
 impl Device {
     // Full resolution readback for explicit personalization snapshots.
-    fn read(&self, out: &mut image::RgbaImage) -> WinResult<()> {
+    pub(super) fn read(&self, out: &mut image::RgbaImage) -> WinResult<()> {
         unsafe {
             let src: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+            self.read_texture(&src, out)
+        }
+    }
+    fn read_texture(&self, src: &ID3D11Texture2D, out: &mut image::RgbaImage) -> WinResult<()> {
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             src.GetDesc(&mut desc);
             desc.BindFlags = 0;
@@ -521,7 +538,7 @@ impl Device {
             let mut dst = None;
             self.dev.CreateTexture2D(&desc, None, Some(&mut dst))?;
             let dst = dst.unwrap();
-            self.ctx.CopyResource(&dst, &src);
+            self.ctx.CopyResource(&dst, src);
             if out.dimensions() != (desc.Width, desc.Height) {
                 *out = image::RgbaImage::new(desc.Width, desc.Height);
             }

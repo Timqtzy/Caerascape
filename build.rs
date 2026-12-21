@@ -47,6 +47,24 @@ fn sprite_shaders(out: &std::path::Path) {
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        println!("cargo:rerun-if-env-changed=CAERASCAPE_DX_PACK");
+        let mut code = String::from("fn packed(key:&str)->Option<&'static [u8]>{ match key {");
+        if let Some(dir) = std::env::var_os("CAERASCAPE_DX_PACK") {
+            let dir = std::fs::canonicalize(dir).unwrap();
+            println!("cargo:rerun-if-changed={}", dir.display());
+            for item in std::fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                if path.extension().is_some_and(|e| e == "bin") {
+                    code.push_str(&format!(
+                        "{:?}=>Some(include_bytes!({:?})),",
+                        path.file_stem().unwrap(),
+                        path
+                    ));
+                }
+            }
+        }
+        code.push_str("_=>None}}");
+        std::fs::write(out.join("dx_pack.rs"), code).unwrap();
         println!("cargo:rerun-if-changed=src/native/sprite.hlsl");
         #[cfg(windows)]
         sprite_shaders(&out);
