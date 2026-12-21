@@ -1,9 +1,14 @@
 use crate::Settings;
 use crate::display::Display;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 // Own the window and its message queue on the same thread. Rendering must
 // continue when the library is minimized or has an open native file dialog.
 pub struct Player {
+    pub frames: Option<Arc<AtomicU64>>,
     pub feed: crate::bridge::Shared,
     stop: std::sync::mpsc::Sender<()>,
     task: Option<std::thread::JoinHandle<Result<(), String>>>,
@@ -19,6 +24,8 @@ impl Player {
         let (ready, started) = std::sync::mpsc::channel();
         let feed = crate::bridge::Shared::default();
         let shared = feed.clone();
+        let frames = Arc::new(AtomicU64::new(0));
+        let counter = frames.clone();
         let task = std::thread::spawn(move || {
             let coast = crate::ext(&path) == "pkg"
                 && s.options.post
@@ -70,7 +77,23 @@ impl Player {
                     return Ok(());
                 }
             };
-            let _ = ready.send(Ok(()));
+            #[cfg(target_os = "linux")]
+            let internal = desktop.stream.is_some();
+            #[cfg(windows)]
+            let internal = true;
+            let _ = ready.send(Ok(
+                internal && (native || streaming.is_some() || clip.animated())
+            ));
+            // mpv and FFmpeg already read the file and advance their own clocks.
+            #[cfg(target_os = "linux")]
+            if !internal {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(std::time::Duration::from_millis(500))
+                {
+                    desktop.update(None, &s)?;
+                }
+                return Ok(());
+            }
             #[allow(unused_mut)]
             let mut started = std::time::Instant::now();
             #[cfg(windows)]
@@ -188,6 +211,7 @@ impl Player {
                         if !buffer.is_empty() {
                             desktop.update(Some(&buffer), &s)?;
                         }
+                        counter.fetch_add(1, Ordering::Relaxed);
                         last = Some(i);
                     }
                 } else if let Some(scene) = streaming {
@@ -195,6 +219,7 @@ impl Player {
                     scene.render(time, &mut buffer)?;
                     crate::controls::filter(&mut buffer, &s);
                     desktop.update(Some(&buffer), &s)?;
+                    counter.fetch_add(1, Ordering::Relaxed);
                     last = Some(i);
                 } else if last != Some(i) || painted.elapsed().as_millis() >= 500 {
                     if let Some(img) = clip.get(i).filter(|_| crate::controls::changed(&s)) {
@@ -203,6 +228,9 @@ impl Player {
                         desktop.update(Some(&filtered), &s)?;
                     } else {
                         desktop.update(clip.get(i), &s)?;
+                    }
+                    if last != Some(i) && clip.get(i).is_some() {
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                     last = Some(i);
                     painted = std::time::Instant::now();
@@ -235,8 +263,9 @@ impl Player {
                 }
             }
         });
-        started.recv().map_err(|e| e.to_string())??;
+        let measured = started.recv().map_err(|e| e.to_string())??;
         Ok(Self {
+            frames: measured.then_some(frames),
             feed,
             stop,
             task: Some(task),
@@ -265,7 +294,9 @@ impl Drop for Player {
 use std::{path::Path, process::Child};
 pub struct Desktop {
     #[cfg(target_os = "linux")]
-    stream: Option<std::os::unix::net::UnixStream>,
+    stream: Option<Box<dyn std::io::Write + Send>>,
+    #[cfg(target_os = "linux")]
+    gnome: Option<(u32, u32)>,
     child: Option<Child>,
     #[cfg(windows)]
     host: Host,
@@ -286,6 +317,62 @@ impl Desktop {
         #[cfg(target_os = "linux")]
         {
             use std::{os::unix::process::CommandExt, process::Command};
+            if crate::gnome::session() {
+                use std::os::fd::OwnedFd;
+                #[cfg(test)]
+                if let Some(stream) = crate::gnome::TEST_STREAM.lock().unwrap().take() {
+                    return Ok(Self {
+                        child: None,
+                        stream: Some(Box::new(stream)),
+                        gnome: Some((1920, 1080)),
+                    });
+                }
+                let (socket, (w, h)) = crate::gnome::connect()?;
+                if crate::video(path) {
+                    let scale = if s.cover {
+                        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+                    } else {
+                        format!(
+                            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+                        )
+                    };
+                    let child = Command::new("ffmpeg")
+                        .args([
+                            "-nostdin",
+                            "-loglevel",
+                            "error",
+                            "-re",
+                            "-stream_loop",
+                            "-1",
+                            "-i",
+                        ])
+                        .arg(path)
+                        .args([
+                            "-an",
+                            "-vf",
+                            &format!("fps={},{}", s.options.fps.clamp(1, 60), scale),
+                            "-pix_fmt",
+                            "bgra",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ])
+                        .stdout(std::process::Stdio::from(OwnedFd::from(socket)))
+                        .process_group(0)
+                        .spawn()
+                        .map_err(|e| format!("GNOME video playback requires FFmpeg: {e}"))?;
+                    return Ok(Self {
+                        child: Some(child),
+                        stream: None,
+                        gnome: Some((w, h)),
+                    });
+                }
+                return Ok(Self {
+                    child: None,
+                    stream: Some(Box::new(socket)),
+                    gnome: Some((w, h)),
+                });
+            }
             let raw = crate::ext(path) == "pkg" || crate::bridge::is_project(path);
             let mut opts = options(s);
             if raw {
@@ -339,7 +426,7 @@ impl Desktop {
                     .map_err(|e| e.to_string())?;
                 cmd.stdin(std::process::Stdio::from(OwnedFd::from(rx)))
                     .arg("-");
-                Some(tx)
+                Some(Box::new(tx) as Box<dyn std::io::Write + Send>)
             } else {
                 cmd.arg(path);
                 None
@@ -350,6 +437,7 @@ impl Desktop {
                 .map_err(|e| format!("Could not launch {:?}. {e}", cmd.get_program()))?;
             Ok(Self {
                 child: Some(child),
+                gnome: None,
                 stream,
             })
         }
@@ -358,6 +446,13 @@ impl Desktop {
         #[cfg(target_os = "linux")]
         if let (Some(stream), Some(img)) = (&mut self.stream, frame) {
             use std::io::Write;
+            let resized;
+            let img = if let Some(size) = self.gnome.filter(|size| img.dimensions() != *size) {
+                resized = crate::gnome::fit(img, s.cover, size);
+                &resized
+            } else {
+                img
+            };
             stream
                 .write_all(img.as_raw())
                 .map_err(|e| format!("Desktop stream stopped. {e}"))?;

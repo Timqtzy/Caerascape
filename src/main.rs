@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod display;
+#[cfg(target_os = "linux")]
+mod gnome;
 #[cfg(windows)]
 mod tray;
 mod workshop;
@@ -69,6 +71,8 @@ struct Library {
     options: preferences::Options,
     displays: HashMap<String, Profile>,
     roots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_gnome: Option<Assignment>,
     titles: HashMap<PathBuf, String>,
     imports: Vec<PathBuf>,
     queue: Vec<PathBuf>,
@@ -82,6 +86,7 @@ impl Default for Library {
             imports: vec![],
             displays: HashMap::new(),
             roots: vec![],
+            pending_gnome: None,
             titles: HashMap::new(),
             queue: vec![],
             minutes: 5,
@@ -370,6 +375,11 @@ impl App {
             }
             _ => {}
         }
+        #[cfg(target_os = "linux")]
+        let pending = gnome::session() && a.lib.pending_gnome.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let pending = false;
+        let resume = resume || pending;
         if resume {
             a.restore();
             if let Some(index) = a
@@ -399,6 +409,16 @@ impl App {
             .get_or_insert(Instant::now() + Duration::from_secs(wait));
     }
     fn restore(&mut self) {
+        #[cfg(target_os = "linux")]
+        if gnome::session()
+            && let Some(saved) = self.lib.pending_gnome.clone()
+        {
+            // Only an explicit Apply can install or re-enable the extension.
+            if let Err(error) = self.start(self.screen, saved, false, false) {
+                self.message = error;
+            }
+            return;
+        }
         let mut errors = vec![];
         for i in 0..self.displays.len() {
             let key = &self.displays[i].id;
@@ -406,7 +426,7 @@ impl App {
                 continue;
             }
             if let Some(saved) = self.lib.displays[key].applied.clone()
-                && let Err(e) = self.start(i, saved, false)
+                && let Err(e) = self.start(i, saved, false, false)
             {
                 errors.push(format!("Display {}: {e}", i + 1));
             }
@@ -553,9 +573,15 @@ impl App {
     }
     fn play(&mut self, i: usize, p: PathBuf, rotating: bool) -> Result<(), String> {
         let settings = self.lib.displays[&self.displays[i].id].settings.clone();
-        self.start(i, Assignment { path: p, settings }, rotating)
+        self.start(i, Assignment { path: p, settings }, rotating, !rotating)
     }
-    fn start(&mut self, i: usize, saved: Assignment, rotating: bool) -> Result<(), String> {
+    fn start(
+        &mut self,
+        i: usize,
+        saved: Assignment,
+        rotating: bool,
+        _explicit_apply: bool,
+    ) -> Result<(), String> {
         let display = self.displays[i].clone();
         let key = display.id.clone();
         let p = saved.path.clone();
@@ -564,10 +590,25 @@ impl App {
         } else {
             self.read(&p)?
         };
+        #[cfg(target_os = "linux")]
+        if _explicit_apply
+            && gnome::session()
+            && !gnome::listening()
+            && gnome::setup()? == gnome::Setup::NextLogin
+        {
+            self.lib.pending_gnome = Some(saved);
+            self.message = gnome::WAITING.into();
+            self.persist();
+            return Ok(());
+        }
         let mut playback = saved.settings.clone();
         playback.options = self.lib.options.clone();
         let desktop = Player::start(p.clone(), playback, clip.clone(), display)
             .inspect_err(|e| self.event(1, e))?;
+        #[cfg(target_os = "linux")]
+        if gnome::session() {
+            self.lib.pending_gnome = None;
+        }
         self.event(2, &format!("Started display {} · {}", i + 1, ext(&p)));
         self.playing.insert(
             key.clone(),
@@ -688,6 +729,32 @@ impl App {
         self.work = 0;
         self.message.clear();
     }
+    #[cfg(target_os = "linux")]
+    fn gnome_actions(&mut self, ui: &mut Ui, path: &PathBuf) {
+        if !gnome::session() {
+            return;
+        }
+        if self.lib.pending_gnome.is_none() && !gnome::listening() {
+            ui.small("Apply installs and enables Caerascape Desktop for your GNOME account. First use may require signing out once.");
+        }
+        if !video(path)
+            && ui
+                .button("Set still wallpaper")
+                .on_hover_text(
+                    "Use the first frame on all displays without enabling the extension.",
+                )
+                .clicked()
+        {
+            let result = self
+                .read(path)
+                .and_then(|clip| gnome::still(path, &clip, &self.profile().settings));
+            if result.is_ok() {
+                self.lib.pending_gnome = None;
+                self.stop(&self.key());
+            }
+            self.message = result.unwrap_or_else(|e| e);
+        }
+    }
     fn displays_ui(&mut self, ui: &mut Ui) {
         let mut idx = self.screen;
         ui.horizontal(|ui| {
@@ -710,6 +777,17 @@ impl App {
             self.switch(idx);
         }
         let key = self.key();
+        #[cfg(target_os = "linux")]
+        if gnome::session()
+            && let Some(pending) = &self.lib.pending_gnome
+        {
+            ui.label(format!("Waiting for GNOME · {}", self.title(&pending.path)));
+            if ui.small_button("Cancel pending wallpaper").clicked() {
+                self.lib.pending_gnome = None;
+                self.message.clear();
+                self.persist();
+            }
+        }
         if let Some(a) = self.playing.get(&key) {
             let status = format!(
                 "{}  ·  {}",
@@ -822,6 +900,8 @@ impl App {
                 format!("    {} × {}", im.width(), im.height())
             });
         ui.colored_label(DIM, format!("{}{size}", ext(&p).to_uppercase()));
+        #[cfg(target_os = "linux")]
+        self.gnome_actions(ui, &p);
         self.wallpaper_controls(ui, &p);
         if primary(ui, "Apply to display")
             && let Err(e) = self.play(self.screen, p.clone(), false)
@@ -905,6 +985,8 @@ impl App {
                 _ => "Local media",
             };
             ui.colored_label(DIM, label);
+            #[cfg(target_os = "linux")]
+            self.gnome_actions(ui, &path);
             self.wallpaper_controls(ui, &path);
             if primary(ui, "Apply to display") {
                 self.lib.titles.insert(path.clone(), item.title.clone());
@@ -1413,6 +1495,16 @@ fn upgrade_keeps_original_and_never_replaces_current_settings() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--setup-gnome")) {
+        match gnome::setup()? {
+            gnome::Setup::Ready => println!("Caerascape Desktop is active."),
+            gnome::Setup::NextLogin => {
+                println!("Caerascape Desktop enabled. Sign out and back in once to load it.")
+            }
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         let arg = std::env::args().nth(1);
