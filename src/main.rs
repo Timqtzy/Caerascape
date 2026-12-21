@@ -4,6 +4,7 @@ mod controls;
 mod desktop;
 mod media;
 mod native;
+mod performance;
 #[cfg(windows)]
 mod personalize;
 #[cfg(windows)]
@@ -25,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod display;
+mod engine_status;
 #[cfg(target_os = "linux")]
 mod gnome;
 #[cfg(windows)]
@@ -1660,6 +1662,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Caerascape Desktop enabled. Sign out and back in once to load it.")
             }
         }
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--engine-status")) {
+        let lib: Library = match fs::read(data_dir().join("library.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Library::default(),
+            Err(e) => return Err(e.into()),
+        };
+        println!("{}", lib.engine_report().text());
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--workshop-status")) {

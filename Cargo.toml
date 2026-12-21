@@ -27,7 +27,7 @@ libloading = "0.8"
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows = { version = "0.62.2", default-features = false, features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell","Win32_System_WinRT","System_UserProfile","Storage","Storage_Streams","Win32_Media_MediaFoundation","Win32_Graphics_Direct3D","Win32_Graphics_Direct3D11","Win32_Graphics_Dxgi","Win32_Graphics_Dxgi_Common","Foundation"] }
-windows-sys = {version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Graphics_OpenGL","Win32_Media_Audio","Win32_UI_Shell","Win32_System_Registry","Win32_System_Power","Win32_System_SystemServices","Win32_System_Threading","Win32_System_Recovery","Win32_System_ProcessStatus"]}
+windows-sys = {version="0.61", features=["Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Graphics_OpenGL","Win32_Media_Audio","Win32_UI_Shell","Win32_System_Registry","Win32_System_Power","Win32_System_SystemServices","Win32_System_Threading","Win32_System_Recovery","Win32_System_ProcessStatus","Win32_System_SystemInformation"]}
 
 [target.'cfg(target_os="linux")'.dependencies]
 x11rb = "0.13"
