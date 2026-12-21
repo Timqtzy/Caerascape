@@ -73,6 +73,7 @@ struct Library {
     options: preferences::Options,
     displays: HashMap<String, Profile>,
     roots: Vec<PathBuf>,
+    workshop_ids: std::collections::BTreeSet<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_gnome: Option<Assignment>,
     titles: HashMap<PathBuf, String>,
@@ -88,6 +89,7 @@ impl Default for Library {
             imports: vec![],
             displays: HashMap::new(),
             roots: vec![],
+            workshop_ids: Default::default(),
             pending_gnome: None,
             titles: HashMap::new(),
             queue: vec![],
@@ -190,6 +192,9 @@ struct App {
     tab: Tab,
     search: String,
     message: String,
+    steam: workshop::Steam,
+    check_steam: Instant,
+    workshop_input: String,
     items: Vec<workshop::Item>,
     posters: Vec<Option<TextureHandle>>,
     work: usize,
@@ -347,6 +352,9 @@ impl App {
             tab: Tab::Library,
             search: String::new(),
             message: String::new(),
+            steam: workshop::Steam::default(),
+            check_steam: Instant::now(),
+            workshop_input: String::new(),
             items: vec![],
             posters: vec![],
             work: 0,
@@ -670,11 +678,9 @@ impl App {
                 if let Some(note) = a.desktop.feed.lock().unwrap().notice.take() {
                     self.message = note;
                 }
-                if !self.background && i == self.screen && bridge::is_project(&a.path) {
-                    ctx.request_repaint_after(Duration::from_millis(55));
+                if !self.background && i == self.screen && a.desktop.feed.lock().unwrap().native {
                     let mut feed = a.desktop.feed.lock().unwrap();
                     feed.pointer = None;
-                    feed.preview_until = Some(Instant::now() + Duration::from_millis(240));
                     if let Some(frame) = feed.latest.take() {
                         if let Some(t) = &mut a.texture {
                             t.set(frame, TextureOptions::LINEAR);
@@ -725,14 +731,26 @@ impl App {
         self.lib.titles.get(p).cloned().unwrap_or_else(|| name(p))
     }
     fn scan(&mut self, ctx: &Context) {
-        self.items = workshop::scan(&self.lib.roots);
+        self.reload_workshop(ctx, workshop::steam());
+        self.message.clear();
+    }
+    fn reload_workshop(&mut self, ctx: &Context, steam: workshop::Steam) {
+        let selected = self.items.get(self.work).map(|i| i.id.clone());
+        self.steam = steam;
+        let mut extra = self.lib.roots.clone();
+        extra.push(workshop::local_root());
+        extra.extend(workshop::portable());
+        self.items = workshop::scan_roots(&self.steam.libraries, &extra);
         self.posters = self
             .items
             .iter()
             .map(|i| i.preview.as_ref().and_then(|p| thumb(ctx, p)))
             .collect();
-        self.work = 0;
-        self.message.clear();
+        self.work = self
+            .items
+            .iter()
+            .position(|i| Some(&i.id) == selected.as_ref())
+            .unwrap_or(0);
     }
     #[cfg(target_os = "linux")]
     fn gnome_actions(&mut self, ui: &mut Ui, path: &PathBuf) {
@@ -822,12 +840,17 @@ impl App {
         let Some(active) = self
             .playing
             .get(&self.key())
-            .filter(|a| a.path == *p && bridge::is_project(p))
+            .filter(|a| a.path == *p && a.desktop.feed.lock().unwrap().native)
         else {
             return false;
         };
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, w * 9. / 16.), Sense::click_and_drag());
+        if ui.is_rect_visible(r) && !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            active.desktop.feed.lock().unwrap().preview_until =
+                Some(Instant::now() + Duration::from_millis(240));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         ui.painter().rect_filled(r, 8, BASE);
         if let Some(t) = &active.texture {
             let flipped = self
@@ -847,6 +870,8 @@ impl App {
             }
             if active.desktop.feed.lock().unwrap().paused {
                 ui.colored_label(DIM, "Paused by playback rule");
+            } else if ext(p) == "pkg" {
+                ui.colored_label(MINT, "Live scene preview");
             } else if self.lib.options.pointer {
                 ui.colored_label(MINT, "Live   ·   Move or click in the preview");
             }
@@ -956,28 +981,110 @@ impl App {
             self.persist();
         }
     }
+    fn add_subscriptions(&mut self, input: &str) {
+        let ids = workshop::subscription_ids(input);
+        if ids.is_empty() {
+            self.message =
+                "No Workshop links or IDs found. Try copying item links from My subscriptions."
+                    .into();
+            return;
+        }
+        let previous = self.lib.workshop_ids.len();
+        self.lib.workshop_ids.extend(ids);
+        self.message = format!(
+            "Added {} Workshop IDs.",
+            self.lib.workshop_ids.len() - previous
+        );
+        self.persist();
+    }
+
+    fn subscription_panel(&mut self, ui: &mut Ui) {
+        CollapsingHeader::new(format!("Subscriptions ({})", self.lib.workshop_ids.len()))
+        .id_salt("subscription-panel")
+        .show(ui, |ui| {
+            ui.label("Paste item links or IDs, or save each page of My subscriptions as HTML and import it here. Only item IDs are saved.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(TextEdit::singleline(&mut self.workshop_input).hint_text("Workshop URL or IDs"));
+                if ui.button("Add").clicked() {
+                    let input = std::mem::take(&mut self.workshop_input);
+                    self.add_subscriptions(&input);
+                }
+                if ui.button("Import files").clicked() && let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Subscription pages or lists", &["htm","html","txt"]).pick_files() {
+                    for file in files {
+                        match workshop::read_subscriptions(&file) {
+                            Ok(input) => self.add_subscriptions(&input),
+                            Err(err) => {self.message = err.to_string(); break;}
+                        }
+                    }
+                }
+            });
+            if self.lib.workshop_ids.is_empty() { return; }
+            ui.label("For missing items, copy a download command and paste it into the Steam console. Steam checks access. Removing a link here leaves your subscriptions and files intact.");
+            #[cfg(target_os = "linux")]
+            if ui.button("Open Steam console").clicked() {
+                std::thread::spawn(|| {
+                    let _ = std::process::Command::new("xdg-open").arg("steam://open/console").status();
+                });
+            }
+            let available: std::collections::HashSet<u64> = self.items.iter().filter_map(|i| i.id.parse().ok()).collect();
+            let mut remove = None;
+            ScrollArea::vertical().id_salt("subscriptions").max_height(140.).show(ui, |ui| {
+                for &id in &self.lib.workshop_ids {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to(id.to_string(),format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));
+                        if available.contains(&id) {
+                            ui.label("Available locally");
+                        } else if ui.button("Copy download command").clicked() {
+                            ui.ctx().copy_text(format!("workshop_download_item 431960 {id}"));
+                            self.message = "Paste into the Steam console and press Enter.".into();
+                        }
+                        if ui.small_button("Remove link").clicked() { remove = Some(id); }
+                    });
+                }
+            });
+            if let Some(id) = remove {
+                self.lib.workshop_ids.remove(&id);
+                self.persist();
+            }
+        });
+    }
+
     fn workshop_panel(&mut self, ui: &mut Ui) {
         let Some(item) = self.items.get(self.work).cloned() else {
-            ui.label("Add your Steam library or Workshop folder to get started.");
+            ui.label("Choose Add folder for a local project or import Steam item links under Subscriptions.");
+            ui.label("Caerascape Workshop folder");
+            ui.small(workshop::local_root().display().to_string());
+            if !self.steam.libraries.is_empty() {
+                ui.label("Steam folders checked");
+            }
+            for folder in &self.steam.libraries {
+                ui.small(folder.display().to_string());
+            }
             return;
         };
         let w = ui.available_width();
-        if !self.interaction(ui, &item.project)
+        if !self.interaction(ui, item.media.as_ref().unwrap_or(&item.project))
             && let Some(tex) = &self.posters[self.work]
         {
             let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.5625), Sense::hover());
             draw_image(ui, r, tex, true, false);
         }
         ui.label(RichText::new(&item.title).size(19.));
-        ui.colored_label(DIM, format!("{}    ·    {}", item.kind, item.id))
-            .on_hover_text(item.project.display().to_string());
-        ui.hyperlink_to(
-            "View on Steam",
-            format!(
-                "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
-                item.id
-            ),
-        );
+        if item.id.starts_with("local:") {
+            ui.colored_label(DIM, &item.kind)
+                .on_hover_text(item.project.display().to_string());
+        } else {
+            ui.colored_label(DIM, format!("{}    ·    {}", item.kind, item.id))
+                .on_hover_text(item.project.display().to_string());
+            ui.hyperlink_to(
+                "View on Steam",
+                format!(
+                    "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                    item.id
+                ),
+            );
+        }
         if let Some(path) = item.media.clone() {
             let label = match ext(&path).as_str() {
                 "pkg" => "Rust scene renderer",
@@ -1028,6 +1135,18 @@ impl App {
     fn gallery(&mut self, ui: &mut Ui) {
         let workshop = self.tab == Tab::Workshop;
         let playlist = self.tab == Tab::Playlist;
+        if workshop {
+            let now = Instant::now();
+            if now >= self.check_steam {
+                self.check_steam = now + Duration::from_secs(5);
+                let steam = workshop::steam();
+                if steam != self.steam {
+                    self.reload_workshop(ui.ctx(), steam);
+                }
+            }
+            ui.ctx()
+                .request_repaint_after(self.check_steam.saturating_duration_since(now));
+        }
         let total = if workshop {
             self.items.len()
         } else if playlist {
@@ -1059,6 +1178,7 @@ impl App {
         if workshop {
             ui.horizontal_wrapped(|ui| {
                 ui.hyperlink_to("Browse Steam Workshop", workshop::URL);
+                ui.hyperlink_to("My subscriptions", workshop::SUBSCRIPTIONS);
                 if ui.button("Rescan").clicked() {
                     self.scan(ui.ctx());
                 }
@@ -1073,10 +1193,11 @@ impl App {
                         self.scan(ui.ctx());
                     } else {
                         self.message =
-                            "Choose a Steam library, 431960 folder or installed item.".into();
+                            "Choose a project folder containing project.json, a collection or a Steam library.".into();
                     }
                 }
             });
+            self.subscription_panel(ui);
         }
         if playlist {
             let key = self.key();
@@ -1101,7 +1222,10 @@ impl App {
                 }
             });
         }
-        let mut ids: Vec<usize> = if playlist {
+        // A manual rescan can remove items after the header was drawn.
+        let mut ids: Vec<usize> = if workshop {
+            (0..self.items.len()).collect()
+        } else if playlist {
             self.profile()
                 .queue
                 .iter()
@@ -1125,7 +1249,7 @@ impl App {
                 if !search.is_empty() {
                     "No matches."
                 } else if workshop {
-                    "Subscribe in Steam, wait for the download, then rescan."
+                    "Add a local wallpaper project or import subscriptions."
                 } else {
                     "Add wallpapers from the library to this display’s playlist."
                 },
@@ -1510,6 +1634,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--workshop-status")) {
+        let steam = workshop::steam();
+        for folder in &steam.libraries {
+            println!(
+                "{} ({})",
+                folder.display(),
+                if folder.is_dir() { "found" } else { "missing" }
+            );
+        }
+        let local = workshop::local_root();
+        let projects = workshop::scan_roots(&[], std::slice::from_ref(&local));
+        println!("{} local projects in {}", projects.len(), local.display());
+        let items = workshop::scan_roots(&steam.libraries, &[]);
+        println!("{} downloaded Steam wallpapers", items.len());
+        if items.is_empty() {
+            println!("No Steam downloads found. Local projects are supported independently.");
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         let arg = std::env::args().nth(1);
@@ -1533,6 +1676,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let dir = data_dir();
     migrate_library(&dir)?;
+    if let Err(err) = fs::create_dir_all(workshop::local_root()) {
+        eprintln!("Could not create the local Workshop folder: {err}");
+    }
     let paths = install(&dir)?;
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--background") {
