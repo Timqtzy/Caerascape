@@ -127,6 +127,8 @@ impl Default for Options {
 }
 thread_local! {pub static CURRENT:std::cell::RefCell<Options>=Default::default();}
 pub struct Dialog {
+    engine: engine_status::Panel,
+    monitor: Option<performance::Monitor>,
     prefs: Options,
     start: bool,
     page: usize,
@@ -141,6 +143,8 @@ impl Dialog {
         #[cfg(not(any(windows, target_os = "linux")))]
         let start = false;
         Self {
+            engine: Default::default(),
+            monitor: None,
             prefs,
             start,
             page: 0,
@@ -540,11 +544,12 @@ impl App {
  ui.spacing_mut().button_padding=vec2(10.,5.);
  ui.heading("Caerascape settings");
  ui.horizontal(|ui|{
- for (i,label) in ["Performance","General","Plugins","About"].iter().enumerate(){
+ for (i,label) in ["Performance","General","Plugins","Engine status","About"].iter().enumerate(){
  ui.selectable_value(&mut d.page,i,*label);
  }
  });
  ui.separator();
+ if d.page != 3 { d.monitor = None; }
  let h=(ctx.content_rect().height()-215.).clamp(175.,580.);
  ScrollArea::vertical().id_salt(d.page).max_height(h).auto_shrink([false,false]).show(ui,|ui|{
  match d.page{
@@ -556,6 +561,11 @@ impl App {
  check(ui,"Scene particles",&mut d.prefs.particles);
  check(ui,"Scene effects",&mut d.prefs.post);
  ui.label("Third-party Wallpaper Engine plugins cannot be loaded.");
+ },
+ 3=>{
+ d.monitor.get_or_insert_with(|| performance::Monitor::start(&self.playing)).show(ui,&self.playing);
+ ui.separator();
+ d.engine.show(ui,&self.lib);
  },
  _=>{
  heading(ui,"Caerascape");
