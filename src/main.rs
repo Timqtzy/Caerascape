@@ -27,11 +27,13 @@ use std::{
 };
 mod display;
 mod engine_status;
+mod folders;
 #[cfg(target_os = "linux")]
 mod gnome;
 #[cfg(windows)]
+mod ipc;
+#[cfg(windows)]
 mod tray;
-mod workshop;
 use std::collections::HashMap;
 const MINT: Color32 = Color32::from_rgb(187, 209, 255);
 const BASE: Color32 = Color32::from_rgb(17, 18, 21);
@@ -71,13 +73,13 @@ impl Default for Settings {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Library {
     options: preferences::Options,
     displays: HashMap<String, Profile>,
-    roots: Vec<PathBuf>,
-    workshop_ids: std::collections::BTreeSet<u64>,
+    folder: PathBuf,
+    only_folder: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_gnome: Option<Assignment>,
     titles: HashMap<PathBuf, String>,
@@ -92,8 +94,8 @@ impl Default for Library {
             options: Default::default(),
             imports: vec![],
             displays: HashMap::new(),
-            roots: vec![],
-            workshop_ids: Default::default(),
+            folder: folders::default_folder(),
+            only_folder: true,
             pending_gnome: None,
             titles: HashMap::new(),
             queue: vec![],
@@ -157,7 +159,6 @@ fn browsing_and_unapplied_settings_do_not_replace_saved_monitors() {
 enum Tab {
     Library,
     Playlist,
-    Workshop,
 }
 // Keep unaffected renderers (including playlist progress) alive. A moved
 // display needs a new child window even when its device path is unchanged.
@@ -189,7 +190,7 @@ struct App {
     config: PathBuf,
     lib: Library,
     paths: Vec<PathBuf>,
-    covers: Vec<Option<TextureHandle>>,
+    covers: HashMap<PathBuf, Option<TextureHandle>>,
     clip: Option<Arc<Clip>>,
     preview: Option<(usize, TextureHandle)>,
     playing: HashMap<String, Active>,
@@ -198,12 +199,11 @@ struct App {
     tab: Tab,
     search: String,
     message: String,
-    steam: workshop::Steam,
-    check_steam: Instant,
-    workshop_input: String,
-    items: Vec<workshop::Item>,
-    posters: Vec<Option<TextureHandle>>,
-    work: usize,
+    builtins: usize,
+    entries: Vec<folders::Item>,
+    folder_count: usize,
+    refresh_folder: Instant,
+    folder_error: Option<String>,
 }
 impl App {
     fn style(ctx: &Context) {
@@ -266,7 +266,7 @@ impl App {
     }
     fn from_config(
         ctx: &Context,
-        mut paths: Vec<PathBuf>,
+        paths: Vec<PathBuf>,
         background: bool,
         config: PathBuf,
         #[cfg(windows)] tray: Option<tray::Tray>,
@@ -279,8 +279,15 @@ impl App {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        if let Some(root) = workshop::portable().first() {
+        let collection = lib.folder.join("Collection");
+        if let Some(root) = Some(collection)
+            .filter(|p| p.is_dir())
+            .or_else(|| folders::portable().into_iter().next())
+        {
             let relocate = |p: &mut PathBuf| {
+                if p.is_file() {
+                    return;
+                }
                 if let Some(id) = p.parent().and_then(|d| d.file_name())
                     && id.to_string_lossy().parse::<u64>().is_ok()
                 {
@@ -290,7 +297,7 @@ impl App {
                         return;
                     }
                 }
-                if !live(p) || p.is_file() {
+                if !live(p) {
                     return;
                 }
                 if let (Some(id), Some(file)) =
@@ -324,12 +331,8 @@ impl App {
                 }
             }
         }
-        paths.extend(lib.imports.clone());
-        let covers = if background {
-            vec![]
-        } else {
-            paths.iter().map(|p| thumb(ctx, p)).collect()
-        };
+        let builtins = paths.len();
+        let covers = HashMap::new();
         let mut a = Self {
             property_cache: Default::default(),
             background,
@@ -340,7 +343,11 @@ impl App {
             #[cfg(windows)]
             retries: 0,
             #[cfg(windows)]
-            scan_at: Instant::now() + Duration::from_secs(2),
+            scan_at: if ipc::client() {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(2)
+            },
             #[cfg(windows)]
             rebuild_hosts: false,
             #[cfg(windows)]
@@ -360,12 +367,11 @@ impl App {
             tab: Tab::Library,
             search: String::new(),
             message: String::new(),
-            steam: workshop::Steam::default(),
-            check_steam: Instant::now(),
-            workshop_input: String::new(),
-            items: vec![],
-            posters: vec![],
-            work: 0,
+            builtins,
+            entries: vec![],
+            folder_count: 0,
+            refresh_folder: Instant::now(),
+            folder_error: None,
         };
         a.appearance(ctx);
         a.refresh();
@@ -382,16 +388,11 @@ impl App {
             }
         }
         let resume = matches!(arg.as_deref(), Some("--resume" | "--tray")) || cfg!(windows);
-        match arg.as_deref() {
-            Some("--workshop" | "--tray" | "--resume" | "--upgrade-tray") | None
-                if arg.is_some() || !workshop::portable().is_empty() =>
-            {
-                a.tab = Tab::Workshop;
-                if !background {
-                    a.scan(ctx);
-                }
+        if !background {
+            if a.lib.folder == folders::default_folder() {
+                let _ = fs::create_dir_all(&a.lib.folder);
             }
-            _ => {}
+            a.scan(true);
         }
         #[cfg(target_os = "linux")]
         let pending = gnome::session() && a.lib.pending_gnome.is_some();
@@ -403,13 +404,10 @@ impl App {
         let resume = resume || pending;
         if resume {
             a.restore();
-            if let Some(index) = a
-                .items
-                .iter()
-                .position(|item| item.media.as_ref() == Some(&a.profile().choice))
-            {
-                a.work = index;
-            }
+        }
+        #[cfg(windows)]
+        if ipc::client() {
+            return a;
         }
         #[cfg(windows)]
         if a.tray.is_none() {
@@ -430,6 +428,10 @@ impl App {
             .get_or_insert(Instant::now() + Duration::from_secs(wait));
     }
     fn restore(&mut self) {
+        #[cfg(windows)]
+        if ipc::client() {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if gnome::session()
             && let Some(saved) = self.lib.pending_gnome.clone()
@@ -480,6 +482,13 @@ impl App {
         }
     }
     fn stop(&mut self, key: &str) {
+        #[cfg(windows)]
+        if ipc::client()
+            && let Err(e) = ipc::send(ipc::Request::Stop(key.into()))
+        {
+            self.message = e;
+            return;
+        }
         self.event(2, "Stopped wallpaper");
         self.playing.remove(key);
         if let Some(prof) = self.lib.displays.get_mut(key) {
@@ -488,6 +497,13 @@ impl App {
         self.persist();
     }
     fn persist(&mut self) {
+        #[cfg(windows)]
+        if ipc::client() {
+            if let Err(e) = ipc::save(&self.lib) {
+                self.message = e;
+            }
+            return;
+        }
         let temp = self.config.with_extension("json.tmp");
         if let Err(e) = fs::write(&temp, serde_json::to_vec_pretty(&self.lib).unwrap())
             .and_then(|_| fs::rename(&temp, &self.config))
@@ -550,6 +566,15 @@ impl App {
         self.select(self.profile().choice.clone());
     }
     fn read(&self, p: &PathBuf) -> Result<Arc<Clip>, String> {
+        #[cfg(windows)]
+        if self.background && bridge::is_project(p) && p.is_file() {
+            // Native players read their own resources. Covers belong to the GUI.
+            return Ok(Arc::new(Clip::placeholder()));
+        }
+        #[cfg(windows)]
+        if ipc::client() {
+            return Clip::read(p).map(Arc::new);
+        }
         if let Some(a) = self.playing.values().find(|a| a.path == *p) {
             return Ok(a.clip.clone());
         }
@@ -571,7 +596,7 @@ impl App {
             Err(e) => self.message = e,
         }
     }
-    fn import(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+    fn import(&mut self, _ctx: &Context, files: Vec<PathBuf>) {
         let mut last = None;
         for p in files {
             if !p.is_file() || !bridge::is_project(&p) && !TYPES.contains(&ext(&p).as_str()) {
@@ -579,7 +604,6 @@ impl App {
                 continue;
             }
             if !self.paths.contains(&p) {
-                self.covers.push(thumb(ctx, &p));
                 self.paths.push(p.clone());
                 self.lib.imports.push(p.clone());
             }
@@ -594,6 +618,25 @@ impl App {
     }
     fn play(&mut self, i: usize, p: PathBuf, rotating: bool) -> Result<(), String> {
         let settings = self.lib.displays[&self.displays[i].id].settings.clone();
+        #[cfg(windows)]
+        if ipc::client() {
+            let key = self.displays[i].id.clone();
+            let saved = Assignment {
+                path: p.clone(),
+                settings,
+            };
+            ipc::save(&self.lib)?;
+            ipc::send(ipc::Request::Play(
+                key.clone(),
+                Box::new(saved.clone()),
+                rotating,
+            ))?;
+            self.lib.displays.get_mut(&key).unwrap().applied = Some(saved);
+            if i == self.screen {
+                self.select(p);
+            }
+            return Ok(());
+        }
         self.start(i, Assignment { path: p, settings }, rotating, !rotating)
     }
     fn start(
@@ -736,29 +779,98 @@ impl App {
         }
     }
     fn title(&self, p: &PathBuf) -> String {
-        self.lib.titles.get(p).cloned().unwrap_or_else(|| name(p))
+        self.lib
+            .titles
+            .get(p)
+            .cloned()
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|i| i.path == *p)
+                    .map(|i| i.title.clone())
+            })
+            .unwrap_or_else(|| name(p))
     }
-    fn scan(&mut self, ctx: &Context) {
-        self.reload_workshop(ctx, workshop::steam());
-        self.message.clear();
+    fn scan(&mut self, force: bool) {
+        self.refresh_folder = Instant::now() + Duration::from_secs(5);
+        let mut entries = match folders::scan(&self.lib.folder) {
+            Ok(items) => {
+                self.folder_error = None;
+                items
+            }
+            Err(e) => {
+                self.folder_error = Some(e.to_string());
+                vec![]
+            }
+        };
+        self.folder_count = entries.len();
+        for root in folders::portable()
+            .into_iter()
+            .filter(|_| !self.lib.only_folder)
+        {
+            if root != self.lib.folder {
+                entries.extend(folders::scan(&root).unwrap_or_default());
+            }
+        }
+        if !force && self.entries == entries {
+            return;
+        }
+        self.entries = entries;
+        self.paths.truncate(self.builtins);
+        let mut seen: std::collections::HashSet<_> = self.paths.iter().cloned().collect();
+        for item in &self.entries {
+            if seen.insert(item.path.clone()) {
+                self.paths.push(item.path.clone());
+            }
+        }
+        for p in self.lib.imports.iter().chain(
+            self.lib
+                .displays
+                .values()
+                .flat_map(|prof| prof.queue.iter()),
+        ) {
+            if seen.insert(p.clone()) {
+                self.paths.push(p.clone());
+            }
+        }
+        self.covers.clear();
     }
-    fn reload_workshop(&mut self, ctx: &Context, steam: workshop::Steam) {
-        let selected = self.items.get(self.work).map(|i| i.id.clone());
-        self.steam = steam;
-        let mut extra = self.lib.roots.clone();
-        extra.push(workshop::local_root());
-        extra.extend(workshop::portable());
-        self.items = workshop::scan_roots(&self.steam.libraries, &extra);
-        self.posters = self
-            .items
-            .iter()
-            .map(|i| i.preview.as_ref().and_then(|p| thumb(ctx, p)))
-            .collect();
-        self.work = self
-            .items
-            .iter()
-            .position(|i| Some(&i.id) == selected.as_ref())
-            .unwrap_or(0);
+    fn folder_toolbar(&mut self, ui: &mut Ui) {
+        let now = Instant::now();
+        if now >= self.refresh_folder {
+            self.scan(false);
+        }
+        ui.ctx()
+            .request_repaint_after(self.refresh_folder.saturating_duration_since(now));
+        ui.horizontal(|ui| {
+            if ui.button("Choose folder").clicked()
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(&self.lib.folder)
+                    .pick_folder()
+            {
+                self.lib.folder = dir;
+                self.lib.only_folder = true;
+                self.search.clear();
+                self.scan(true);
+                self.persist();
+            }
+            if ui.button("Refresh").clicked() {
+                self.scan(true);
+            }
+            if ui
+                .checkbox(&mut self.lib.only_folder, "Folder only")
+                .changed()
+            {
+                self.scan(true);
+                self.persist();
+            }
+            let path = self.lib.folder.display().to_string();
+            ui.add(Label::new(RichText::new(&path).color(DIM)).truncate())
+                .on_hover_text(path);
+        });
+        if let Some(e) = &self.folder_error {
+            ui.colored_label(Color32::LIGHT_RED, format!("Folder unavailable. {e}"));
+        }
     }
     #[cfg(target_os = "linux")]
     fn gnome_actions(&mut self, ui: &mut Ui, path: &PathBuf) {
@@ -896,10 +1008,6 @@ impl App {
     }
     fn inspector(&mut self, ui: &mut Ui) {
         self.displays_ui(ui);
-        if self.tab == Tab::Workshop {
-            self.workshop_panel(ui);
-            return;
-        }
         let p = self.profile().choice.clone();
         let key = self.key();
         let w = ui.available_width();
@@ -940,6 +1048,17 @@ impl App {
         ui.colored_label(DIM, format!("{}{size}", ext(&p).to_uppercase()));
         #[cfg(target_os = "linux")]
         self.gnome_actions(ui, &p);
+        #[cfg(target_os = "linux")]
+        if self.lib.options.storage_optimizer && ext(&p) == "pkg" {
+            if self.optimizer.is_some() {
+                    ui.horizontal(|ui| {ui.spinner(); ui.label("Optimizing storage…");});
+                } else if ui.button("Optimize storage")
+                    .on_hover_text("Compress this package with Btrfs Zstd. Shared extents may take more space after compression.")
+                    .clicked() {
+                    self.optimizer = Some(storage::start(p.clone(), self.title(&p), ui.ctx().clone()));
+                }
+        }
+
         self.wallpaper_controls(ui, &p);
         if primary(ui, "Apply to display")
             && let Err(e) = self.play(self.screen, p.clone(), false)
@@ -967,6 +1086,7 @@ impl App {
             self.persist();
         }
         if self.lib.imports.contains(&p)
+            && !self.entries.iter().any(|item| item.path == p)
             && ui
                 .small_button("Remove from library")
                 .on_hover_text("Keeps the original file")
@@ -983,206 +1103,39 @@ impl App {
             self.lib.queue.retain(|f| *f != p);
             if let Some(i) = self.paths.iter().position(|f| *f == p) {
                 self.paths.remove(i);
-                self.covers.remove(i);
+                self.covers.remove(&p);
             }
             self.select(self.paths[0].clone());
             self.persist();
         }
     }
-    fn add_subscriptions(&mut self, input: &str) {
-        let ids = workshop::subscription_ids(input);
-        if ids.is_empty() {
-            self.message =
-                "No Workshop links or IDs found. Try copying item links from My subscriptions."
-                    .into();
-            return;
-        }
-        let previous = self.lib.workshop_ids.len();
-        self.lib.workshop_ids.extend(ids);
-        self.message = format!(
-            "Added {} Workshop IDs.",
-            self.lib.workshop_ids.len() - previous
-        );
-        self.persist();
-    }
-
-    fn subscription_panel(&mut self, ui: &mut Ui) {
-        CollapsingHeader::new(format!("Subscriptions ({})", self.lib.workshop_ids.len()))
-        .id_salt("subscription-panel")
-        .show(ui, |ui| {
-            ui.label("Paste item links or IDs, or save each page of My subscriptions as HTML and import it here. Only item IDs are saved.");
-            ui.horizontal_wrapped(|ui| {
-                ui.add(TextEdit::singleline(&mut self.workshop_input).hint_text("Workshop URL or IDs"));
-                if ui.button("Add").clicked() {
-                    let input = std::mem::take(&mut self.workshop_input);
-                    self.add_subscriptions(&input);
-                }
-                if ui.button("Import files").clicked() && let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Subscription pages or lists", &["htm","html","txt"]).pick_files() {
-                    for file in files {
-                        match workshop::read_subscriptions(&file) {
-                            Ok(input) => self.add_subscriptions(&input),
-                            Err(err) => {self.message = err.to_string(); break;}
-                        }
-                    }
-                }
-            });
-            if self.lib.workshop_ids.is_empty() { return; }
-            ui.label("For missing items, copy a download command and paste it into the Steam console. Steam checks access. Removing a link here leaves your subscriptions and files intact.");
-            #[cfg(target_os = "linux")]
-            if ui.button("Open Steam console").clicked() {
-                std::thread::spawn(|| {
-                    let _ = std::process::Command::new("xdg-open").arg("steam://open/console").status();
-                });
-            }
-            let available: std::collections::HashSet<u64> = self.items.iter().filter_map(|i| i.id.parse().ok()).collect();
-            let mut remove = None;
-            ScrollArea::vertical().id_salt("subscriptions").max_height(140.).show(ui, |ui| {
-                for &id in &self.lib.workshop_ids {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.hyperlink_to(id.to_string(),format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"));
-                        if available.contains(&id) {
-                            ui.label("Available locally");
-                        } else if ui.button("Copy download command").clicked() {
-                            ui.ctx().copy_text(format!("workshop_download_item 431960 {id}"));
-                            self.message = "Paste into the Steam console and press Enter.".into();
-                        }
-                        if ui.small_button("Remove link").clicked() { remove = Some(id); }
-                    });
-                }
-            });
-            if let Some(id) = remove {
-                self.lib.workshop_ids.remove(&id);
-                self.persist();
-            }
-        });
-    }
-
-    fn workshop_panel(&mut self, ui: &mut Ui) {
-        let Some(item) = self.items.get(self.work).cloned() else {
-            ui.label("Choose Add folder for a local project or import Steam item links under Subscriptions.");
-            ui.label("Caerascape Workshop folder");
-            ui.small(workshop::local_root().display().to_string());
-            if !self.steam.libraries.is_empty() {
-                ui.label("Steam folders checked");
-            }
-            for folder in &self.steam.libraries {
-                ui.small(folder.display().to_string());
-            }
-            return;
-        };
-        let w = ui.available_width();
-        if !self.interaction(ui, item.media.as_ref().unwrap_or(&item.project))
-            && let Some(tex) = &self.posters[self.work]
-        {
-            let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.5625), Sense::hover());
-            draw_image(ui, r, tex, true, false);
-        }
-        ui.label(RichText::new(&item.title).size(19.));
-        if item.id.starts_with("local:") {
-            ui.colored_label(DIM, &item.kind)
-                .on_hover_text(item.project.display().to_string());
-        } else {
-            ui.colored_label(DIM, format!("{}    ·    {}", item.kind, item.id))
-                .on_hover_text(item.project.display().to_string());
-            ui.hyperlink_to(
-                "View on Steam",
-                format!(
-                    "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
-                    item.id
-                ),
-            );
-        }
-        if let Some(path) = item.media.clone() {
-            let label = match ext(&path).as_str() {
-                "pkg" => "Rust scene renderer",
-                "json" => match item.kind.as_str() {
-                    "video" => "Original video",
-                    "web" if item.id == "3855712186" => "Native interactive stickers",
-                    "web" => "Native Spine 4.2",
-                    _ => "Native OpenGL scene",
-                },
-                _ => "Local media",
-            };
-            ui.colored_label(DIM, label);
-            #[cfg(target_os = "linux")]
-            if self.lib.options.storage_optimizer && ext(&path) == "pkg" {
-                if self.optimizer.is_some() {
-                    ui.horizontal(|ui| {ui.spinner(); ui.label("Optimizing storage…");});
-                } else if ui.button("Optimize storage")
-                    .on_hover_text("Compress this package with Btrfs Zstd. Shared extents may take more space after compression.")
-                    .clicked() {
-                    self.optimizer = Some(storage::start(path.clone(), item.title.clone(), ui.ctx().clone()));
-                }
-            }
-            #[cfg(target_os = "linux")]
-            self.gnome_actions(ui, &path);
-            self.wallpaper_controls(ui, &path);
-            if primary(ui, "Apply to display") {
-                self.lib.titles.insert(path.clone(), item.title.clone());
-                if !self.paths.contains(&path) {
-                    self.covers.push(thumb(ui.ctx(), &path));
-                    self.paths.push(path.clone());
-                    self.lib.imports.push(path.clone());
-                }
-                if let Err(e) = self.play(self.screen, path, false) {
-                    self.message = e;
-                }
-            } else if ui.button("+ Add to playlist").clicked() {
-                let key = self.key();
-                let queue = &mut self.lib.displays.get_mut(&key).unwrap().queue;
-                if !queue.contains(&path) {
-                    queue.push(path.clone());
-                }
-                if !self.paths.contains(&path) {
-                    self.paths.push(path.clone());
-                    self.covers.push(thumb(ui.ctx(), &path));
-                    self.lib.imports.push(path.clone());
-                }
-                self.lib.titles.insert(path, item.title.clone());
-                self.persist();
-                self.message = "Added to this display’s playlist.".into();
-            } else if ui.button("Open in library").clicked() {
-                self.lib.titles.insert(path.clone(), item.title.clone());
-                self.import(ui.ctx(), vec![path]);
-            }
-        } else {
-            ui.colored_label(DIM, "No playable source in this folder.");
-        }
-    }
     fn gallery(&mut self, ui: &mut Ui) {
-        let workshop = self.tab == Tab::Workshop;
         let playlist = self.tab == Tab::Playlist;
-        if workshop {
-            let now = Instant::now();
-            if now >= self.check_steam {
-                self.check_steam = now + Duration::from_secs(5);
-                let steam = workshop::steam();
-                if steam != self.steam {
-                    self.reload_workshop(ui.ctx(), steam);
-                }
-            }
-            ui.ctx()
-                .request_repaint_after(self.check_steam.saturating_duration_since(now));
+        if !playlist {
+            self.folder_toolbar(ui);
         }
-        let total = if workshop {
-            self.items.len()
-        } else if playlist {
-            self.profile().queue.len()
+        let mut ids: Vec<usize> = if playlist {
+            self.profile()
+                .queue
+                .iter()
+                .filter_map(|p| self.paths.iter().position(|f| f == p))
+                .collect()
         } else {
-            self.paths.len()
+            let positions: HashMap<_, _> =
+                self.paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
+            let mut ids: Vec<_> = self.entries[..self.folder_count]
+                .iter()
+                .filter_map(|e| positions.get(&e.path).copied())
+                .collect();
+            if !self.lib.only_folder {
+                let listed: std::collections::HashSet<_> = ids.iter().copied().collect();
+                ids.extend((0..self.paths.len()).filter(|i| !listed.contains(i)));
+            }
+            ids
         };
+        let total = ids.len();
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if workshop {
-                    "Installed items"
-                } else if playlist {
-                    "Playlist"
-                } else {
-                    "Wallpapers"
-                })
-                .size(23.),
-            );
+            ui.label(RichText::new(if playlist { "Playlist" } else { "Wallpapers" }).size(23.));
             ui.colored_label(DIM, total.to_string());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
@@ -1193,30 +1146,6 @@ impl App {
                 );
             });
         });
-        if workshop {
-            ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to("Browse Steam Workshop", workshop::URL);
-                ui.hyperlink_to("My subscriptions", workshop::SUBSCRIPTIONS);
-                if ui.button("Rescan").clicked() {
-                    self.scan(ui.ctx());
-                }
-                if ui.button("Add folder").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    if let Some(p) = workshop::root(&dir) {
-                        if !self.lib.roots.contains(&p) {
-                            self.lib.roots.push(p);
-                            self.persist();
-                        }
-                        self.scan(ui.ctx());
-                    } else {
-                        self.message =
-                            "Choose a project folder containing project.json, a collection or a Steam library.".into();
-                    }
-                }
-            });
-            self.subscription_panel(ui);
-        }
         if playlist {
             let key = self.key();
             self.playlist_tools(ui);
@@ -1240,24 +1169,15 @@ impl App {
                 }
             });
         }
-        // A manual rescan can remove items after the header was drawn.
-        let mut ids: Vec<usize> = if workshop {
-            (0..self.items.len()).collect()
-        } else if playlist {
-            self.profile()
-                .queue
-                .iter()
-                .filter_map(|p| self.paths.iter().position(|f| f == p))
-                .collect()
-        } else {
-            (0..total).collect()
-        };
+        let names: HashMap<_, _> = self.entries.iter().map(|e| (&e.path, &e.title)).collect();
         let title = |i: usize| {
-            if workshop {
-                self.items[i].title.clone()
-            } else {
-                self.title(&self.paths[i])
-            }
+            let path = &self.paths[i];
+            self.lib
+                .titles
+                .get(path)
+                .or_else(|| names.get(path).copied())
+                .cloned()
+                .unwrap_or_else(|| name(path))
         };
         let search = self.search.to_lowercase();
         ids.retain(|&i| title(i).to_lowercase().contains(&search));
@@ -1266,16 +1186,18 @@ impl App {
                 DIM,
                 if !search.is_empty() {
                     "No matches."
-                } else if workshop {
-                    "Add a local wallpaper project or import subscriptions."
+                } else if !playlist {
+                    "Add images or videos to your wallpaper folder, or choose another folder."
                 } else {
                     "Add wallpapers from the library to this display’s playlist."
                 },
             );
         }
+        let choice = self.profile().choice.clone();
+        let mut visible = std::collections::HashSet::new();
         let mut clicked = None;
         ScrollArea::vertical()
-            .id_salt((workshop, playlist))
+            .id_salt((self.lib.only_folder, playlist))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let cols = ((ui.available_width() / 216.) as usize).clamp(2, 6);
@@ -1284,21 +1206,26 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.;
                         for &i in row {
-                            let selected = if workshop {
-                                i == self.work
-                            } else {
-                                self.profile().choice == self.paths[i]
-                            };
-                            let tex = if workshop {
-                                &self.posters[i]
-                            } else {
-                                &self.covers[i]
-                            };
+                            let selected = choice == self.paths[i];
                             let (r, response) =
                                 ui.allocate_exact_size(vec2(w, w * 0.61 + 33.), Sense::click());
                             let paint = ui.painter();
                             let mut pic = r;
                             pic.max.y -= 33.;
+                            if !ui.is_rect_visible(r) {
+                                continue;
+                            }
+                            let path = &self.paths[i];
+                            visible.insert(path.clone());
+                            let tex = self.covers.entry(path.clone()).or_insert_with(|| {
+                                let src = self
+                                    .entries
+                                    .iter()
+                                    .find(|item| item.path == *path)
+                                    .and_then(|item| item.preview.as_ref())
+                                    .unwrap_or(path);
+                                thumb(ui.ctx(), src)
+                            });
                             if let Some(tex) = tex {
                                 draw_image(ui, pic, tex, true, false);
                             } else {
@@ -1306,7 +1233,7 @@ impl App {
                                 paint.text(
                                     pic.center(),
                                     Align2::CENTER_CENTER,
-                                    if !workshop && video(&self.paths[i]) {
+                                    if video(&self.paths[i]) {
                                         "Video"
                                     } else {
                                         "No preview"
@@ -1346,13 +1273,12 @@ impl App {
                     });
                 }
             });
+        if self.covers.len() > 64 {
+            self.covers.retain(|p, _| visible.contains(p));
+        }
         if let Some(i) = clicked {
-            if workshop {
-                self.work = i;
-            } else {
-                self.select(self.paths[i].clone());
-                self.persist();
-            }
+            self.select(self.paths[i].clone());
+            self.persist();
         }
     }
 }
@@ -1385,6 +1311,14 @@ fn panel(color: Color32, n: i8) -> Frame {
 
 impl App {
     fn maintain(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        if ipc::client() {
+            if let Err(e) = ipc::poll(self, ctx) {
+                eprintln!("{e}");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
         #[cfg(not(windows))]
         let _ = ctx;
         #[cfg(windows)]
@@ -1446,30 +1380,6 @@ impl App {
             ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
     }
-    #[cfg(windows)]
-    fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
-        let ctx = &cc.egui_ctx;
-        if self.tray.as_ref().is_some_and(|t| !t.attach(cc)) {
-            self.tray = None;
-        }
-        if self.background {
-            self.background = false;
-            Self::style(ctx);
-            self.appearance(ctx);
-            self.covers = self.paths.iter().map(|p| thumb(ctx, p)).collect();
-            let note = std::mem::take(&mut self.message);
-            self.scan(ctx);
-            self.switch(self.screen);
-            self.work = self
-                .items
-                .iter()
-                .position(|i| i.media.as_ref() == Some(&self.profile().choice))
-                .unwrap_or(0);
-            if !note.is_empty() {
-                self.message = note;
-            }
-        }
-    }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -1484,28 +1394,6 @@ impl eframe::App for App {
                     self.message =
                         result.unwrap_or_else(|_| "Storage optimization interrupted.".into());
                 }
-            }
-        }
-        #[cfg(windows)]
-        {
-            let previous = self.background;
-            self.background = self.tray.is_some() && tray::hidden();
-            if previous && !self.background && self.clip.is_none() {
-                self.switch(self.screen);
-            }
-            if self.background && !previous {
-                self.preview = None;
-                for a in self.playing.values_mut() {
-                    a.texture = None;
-                    let mut feed = a.desktop.feed.lock().unwrap();
-                    feed.pointer = None;
-                    feed.latest = None;
-                    feed.preview_until = None;
-                }
-            }
-            if self.background {
-                self.tick(ctx);
-                return;
             }
         }
         if self.lib.options.shortcut
@@ -1552,18 +1440,11 @@ impl eframe::App for App {
                     }
                     ui.label(RichText::new("Caerascape").size(21.));
                     ui.add_space(18.);
-                    for (tab, label) in [
-                        (Tab::Library, "Library"),
-                        (Tab::Playlist, "Playlist"),
-                        (Tab::Workshop, "Workshop"),
-                    ] {
+                    for (tab, label) in [(Tab::Library, "Library"), (Tab::Playlist, "Playlist")] {
                         if ui.selectable_label(self.tab == tab, label).clicked() {
                             self.tab = tab;
                             self.search.clear();
                             self.message.clear();
-                            if tab == Tab::Workshop {
-                                self.scan(ctx);
-                            }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1673,29 +1554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", lib.engine_report().text());
         return Ok(());
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--workshop-status")) {
-        let steam = workshop::steam();
-        for folder in &steam.libraries {
-            println!(
-                "{} ({})",
-                folder.display(),
-                if folder.is_dir() { "found" } else { "missing" }
-            );
-        }
-        let local = workshop::local_root();
-        let projects = workshop::scan_roots(&[], std::slice::from_ref(&local));
-        println!("{} local projects in {}", projects.len(), local.display());
-        let items = workshop::scan_roots(&steam.libraries, &[]);
-        println!("{} downloaded Steam wallpapers", items.len());
-        if items.is_empty() {
-            println!("No Steam downloads found. Local projects are supported independently.");
-        }
-        return Ok(());
-    }
     #[cfg(windows)]
     {
         let arg = std::env::args().nth(1);
-        if tray::activate_existing(arg.as_deref() == Some("--tray")) {
+        if arg.as_deref() == Some("--manager") {
+            ipc::init_client()?;
+        }
+        if !ipc::client() && tray::activate_existing(arg.as_deref() == Some("--tray")) {
             return Ok(());
         }
     }
@@ -1715,9 +1580,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let dir = data_dir();
     migrate_library(&dir)?;
-    if let Err(err) = fs::create_dir_all(workshop::local_root()) {
-        eprintln!("Could not create the local Workshop folder: {err}");
-    }
     let paths = install(&dir)?;
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--background") {
@@ -1726,47 +1588,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(target_os = "linux")]
     let ownership = startup::manager(&dir)?;
-    #[cfg(windows)]
-    let prior = {
-        let tray = tray::Tray::new();
-        if std::env::args().nth(1).as_deref() == Some("--tray") && tray.is_some() {
-            let ctx = Context::default();
-            let mut app = App::new(&ctx, paths.clone(), true, tray);
-            while app.tray.as_ref().unwrap().wait() {
-                app.maintain(&ctx);
-                app.tick(&ctx);
-            }
-            if app.tray.as_ref().unwrap().quitting() {
-                return Ok(());
-            }
-            Ok(app)
-        } else {
-            Err(tray)
-        }
-    };
-    let options = eframe::NativeOptions {
+    let options = || eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1160., 770.])
             .with_min_inner_size([930., 600.])
             .with_drag_and_drop(true),
         ..Default::default()
     };
+    #[cfg(windows)]
+    {
+        if !ipc::client()
+            && let Some(tray) = tray::Tray::new()
+        {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, paths, true, Some(tray));
+            ipc::serve(&mut app, &ctx)?;
+            return Ok(());
+        }
+        eframe::run_native(
+            "Caerascape",
+            options(),
+            Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, paths, false, None)))),
+        )?;
+    }
+    #[cfg(target_os = "linux")]
     eframe::run_native(
         "Caerascape",
-        options,
-        Box::new(move |cc| {
-            #[cfg(windows)]
-            {
-                let mut app =
-                    prior.unwrap_or_else(|tray| App::new(&cc.egui_ctx, paths, false, tray));
-                app.attach(cc);
-                Ok(Box::new(app))
-            }
-            #[cfg(not(windows))]
-            {
-                Ok(Box::new(App::new(&cc.egui_ctx, paths, false)))
-            }
-        }),
+        options(),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, paths, false)))),
     )?;
     #[cfg(target_os = "linux")]
     {
@@ -1872,4 +1721,21 @@ fn monitor_recovery() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(folder).unwrap();
+}
+
+#[test]
+fn folder_settings_roundtrip() {
+    let mut lib: Library =
+        serde_json::from_str(r#"{"imports":["still.png"],"queue":["loop.gif"],"minutes":17}"#)
+            .unwrap();
+    assert_eq!(lib.folder, folders::default_folder());
+    assert!(lib.only_folder);
+    lib.folder = PathBuf::from("my wallpapers");
+    lib.only_folder = true;
+    let saved: Library = serde_json::from_slice(&serde_json::to_vec(&lib).unwrap()).unwrap();
+    assert_eq!(saved.folder, lib.folder);
+    assert!(saved.only_folder);
+    assert_eq!(saved.queue, lib.queue);
+    assert_eq!(saved.imports, lib.imports);
+    assert_eq!(saved.minutes, 17);
 }

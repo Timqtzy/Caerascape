@@ -1,8 +1,8 @@
 // Read-only checks. Never connect to the live stream to probe it: a new
 // connection would replace the wallpaper that is currently playing.
-use crate::{Library, workshop};
+use crate::{Library, folders};
 use eframe::egui::{self, Ui};
-use std::{collections::BTreeSet, path::PathBuf, thread};
+use std::{path::PathBuf, thread};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
@@ -102,12 +102,7 @@ impl Report {
         lines.join("\n")
     }
 
-    fn scan(
-        ids: BTreeSet<u64>,
-        mut roots: Vec<PathBuf>,
-        saved: Vec<PathBuf>,
-        pending: bool,
-    ) -> Self {
+    fn scan(root: PathBuf, saved: Vec<PathBuf>, pending: bool) -> Self {
         let mut report = Self::default();
         match crate::native::check_graphics() {
             Ok(version) if crate::native::software_renderer(&version) => report.engine.add(
@@ -123,51 +118,21 @@ impl Report {
             ),
         }
         report.platform();
-        let steam = workshop::steam();
-        let found = !steam.libraries.is_empty();
-        report.optional.add(
-            "Steam libraries",
-            if found { Ready } else { Missing },
-            if found {
-                "Steam library detected. Local projects also work offline."
-            } else {
-                "Use Workshop → Add folder for a custom library or local collection."
-            },
-        );
-        roots.push(workshop::local_root());
-        roots.extend(workshop::portable());
-        let items = workshop::scan_roots(&steam.libraries, &roots);
-        let available = items
-            .iter()
-            .filter(|i| i.media.as_ref().is_some_and(|p| p.is_file()))
-            .count();
-        let local_ids: BTreeSet<u64> = items
-            .iter()
-            .filter_map(|item| item.id.parse().ok())
-            .collect();
-        report.library.add(
-            "Workshop projects",
-            if items.is_empty() {
-                Off
-            } else if available < items.len() {
-                Action
-            } else {
-                Ready
-            },
-            format!(
-                "{available} of {} projects have a supported local source. {}",
-                items.len(),
-                if available < items.len() {
-                    "Check for missing files or unsupported project types."
-                } else if items.is_empty() {
-                    "Add a folder or download a project in Workshop."
-                } else {
-                    ""
-                }
-            )
-            .trim(),
-        );
-        report.subscriptions(&ids, &local_ids);
+        match folders::scan(&root) {
+            Ok(items) => report.library.add(
+                "Wallpaper folder",
+                if items.is_empty() { Off } else { Ready },
+                format!(
+                    "{} local wallpapers. Choose a folder in Library.",
+                    items.len()
+                ),
+            ),
+            Err(_) => report.library.add(
+                "Wallpaper folder",
+                Action,
+                "Folder unavailable. Choose another folder in Library.",
+            ),
+        };
         let absent = saved.iter().filter(|p| !p.is_file()).count();
         let (state, message) = if pending {
             (
@@ -194,39 +159,6 @@ impl Report {
         };
         report.library.add("Saved wallpapers", state, message);
         report
-    }
-
-    fn subscriptions(&mut self, ids: &BTreeSet<u64>, local: &BTreeSet<u64>) {
-        if ids.is_empty() {
-            return;
-        }
-        let missing = ids.difference(local).collect::<Vec<_>>();
-        let mut text = format!(
-            "{} of {} imported items found locally.",
-            ids.len() - missing.len(),
-            ids.len()
-        );
-        if !missing.is_empty() {
-            let list = missing
-                .iter()
-                .take(8)
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rest = if missing.len() > 8 {
-                format!(" and {} more", missing.len() - 8)
-            } else {
-                String::new()
-            };
-            text.push_str(&format!(
-                " Missing IDs include {list}{rest}. Open Workshop → Subscriptions to download."
-            ));
-        }
-        self.library.add(
-            "Imported subscription links",
-            if missing.is_empty() { Ready } else { Action },
-            text,
-        );
     }
 
     fn startup(&mut self, enabled: bool) {
@@ -405,8 +337,7 @@ impl Group {
 
 impl Library {
     fn engine_check(&self) -> impl FnOnce() -> Report + Send + 'static {
-        let ids = self.workshop_ids.clone();
-        let roots = self.roots.clone();
+        let root = self.folder.clone();
         let saved = self
             .displays
             .values()
@@ -416,7 +347,7 @@ impl Library {
         let pending = crate::gnome::session() && self.pending_gnome.is_some();
         #[cfg(not(target_os = "linux"))]
         let pending = false;
-        move || Report::scan(ids, roots, saved, pending)
+        move || Report::scan(root, saved, pending)
     }
     pub fn engine_report(&self) -> Report {
         self.engine_check()()
@@ -479,20 +410,6 @@ impl Panel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_downloads_are_separate_from_engine_requirements() {
-        let mut report = Report::default();
-        report.engine.add("Renderer", Ready, "OpenGL");
-        report.optional.add("Steam", Missing, "No Steam library");
-        report.subscriptions(&[123, 456, 789].into(), &[123].into());
-        assert_eq!(report.summary(), "1 of 1 playback checks passed");
-        assert_eq!(report.library.0[0].state, Action);
-        assert!(report.text().contains("456, 789"));
-        assert!(report.text().contains("1 of 3 imported"));
-        report.subscriptions(&[123].into(), &[123].into());
-        assert_eq!(report.library.0[1].state, Ready);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn connection_requires_both_extension_and_socket() {
@@ -512,7 +429,9 @@ mod tests {
             Action,
             "Enable the extension and check again.",
         );
-        report.subscriptions(&(1..50).collect(), &BTreeSet::new());
+        report
+            .library
+            .add("Wallpaper folder", Ready, "14 local wallpapers");
         let mut panel = Panel {
             report: Some(report),
             ..Default::default()
