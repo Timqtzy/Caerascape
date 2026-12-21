@@ -21,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 mod display;
-mod editor;
 #[cfg(windows)]
 mod tray;
 mod workshop;
@@ -146,7 +145,6 @@ enum Tab {
     Library,
     Playlist,
     Workshop,
-    Editor,
 }
 // Keep unaffected renderers (including playlist progress) alive. A moved
 // display needs a new child window even when its device path is unchanged.
@@ -183,7 +181,6 @@ struct App {
     displays: Vec<display::Display>,
     screen: usize,
     tab: Tab,
-    editor: editor::Editor,
     search: String,
     message: String,
     items: Vec<workshop::Item>,
@@ -341,7 +338,6 @@ impl App {
             displays: vec![],
             screen: 0,
             tab: Tab::Library,
-            editor: Default::default(),
             search: String::new(),
             message: String::new(),
             items: vec![],
@@ -364,7 +360,6 @@ impl App {
         }
         let resume = matches!(arg.as_deref(), Some("--resume" | "--tray")) || cfg!(windows);
         match arg.as_deref() {
-            Some("--editor") => a.tab = Tab::Editor,
             Some("--workshop" | "--tray" | "--resume" | "--upgrade-tray") | None
                 if arg.is_some() || !workshop::portable().is_empty() =>
             {
@@ -619,13 +614,7 @@ impl App {
         }
     }
     fn tick(&mut self, ctx: &Context) {
-        if let Some(result) = self.editor.finish() {
-            match result {
-                Ok(p) => self.import(ctx, vec![p]),
-                Err(e) => self.message = e,
-            }
-        }
-        if self.editor.busy() || !self.playing.is_empty() {
+        if !self.playing.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
         for i in 0..self.displays.len() {
@@ -790,10 +779,6 @@ impl App {
         true
     }
     fn inspector(&mut self, ui: &mut Ui) {
-        if self.tab == Tab::Editor {
-            self.editor.controls(ui, &mut self.message);
-            return;
-        }
         self.displays_ui(ui);
         if self.tab == Tab::Workshop {
             self.workshop_panel(ui);
@@ -862,21 +847,6 @@ impl App {
                 q.push(p.clone());
             }
             self.persist();
-        }
-        if !live(&p)
-            && !video(&p)
-            && ui
-                .add_sized([w, 33.], Button::new("Edit wallpaper"))
-                .on_hover_text("Imported GIFs use their first frame")
-                .clicked()
-        {
-            match self.editor.load(p.clone()) {
-                Ok(()) => {
-                    self.tab = Tab::Editor;
-                    self.message.clear();
-                }
-                Err(e) => self.message = e,
-            }
         }
         if self.lib.imports.contains(&p)
             && ui
@@ -969,10 +939,6 @@ impl App {
         }
     }
     fn gallery(&mut self, ui: &mut Ui) {
-        if self.tab == Tab::Editor {
-            self.editor.canvas(ui);
-            return;
-        }
         let workshop = self.tab == Tab::Workshop;
         let playlist = self.tab == Tab::Playlist;
         let total = if workshop {
@@ -1349,7 +1315,6 @@ impl eframe::App for App {
                         (Tab::Library, "Library"),
                         (Tab::Playlist, "Playlist"),
                         (Tab::Workshop, "Workshop"),
-                        (Tab::Editor, "Wallpaper Editor"),
                     ] {
                         if ui.selectable_label(self.tab == tab, label).clicked() {
                             self.tab = tab;
