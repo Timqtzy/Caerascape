@@ -258,6 +258,14 @@ impl Renderer {
         }
     }
     #[cfg(windows)]
+    pub fn d3d(&self) -> bool {
+        match &self.engine {
+            Engine::Scene(g, _) | Engine::Shelf(g, _) | Engine::Web(g, _) => g.dx.is_some(),
+            Engine::SystemVideo(m) => m.video.is_some(),
+            _ => self.sprites(),
+        }
+    }
+    #[cfg(windows)]
     pub fn sprites(&self) -> bool {
         matches!(self.engine, Engine::Sprites(_))
     }
@@ -267,6 +275,36 @@ impl Renderer {
         speed: f32,
         #[cfg(windows)] surface: Option<*mut std::ffi::c_void>,
     ) -> R<Self> {
+        #[cfg(windows)]
+        if surface.is_some() {
+            match Self::open_backend(path, mute, speed, surface) {
+                Ok(renderer) => return Ok(renderer),
+                Err(e) => eprintln!("D3D11 unavailable: {e}. Using the compatibility renderer."),
+            }
+        }
+        Self::open_backend(
+            path,
+            mute,
+            speed,
+            #[cfg(windows)]
+            None,
+        )
+    }
+    fn open_backend(
+        path: &Path,
+        mute: bool,
+        speed: f32,
+        #[cfg(windows)] surface: Option<*mut std::ffi::c_void>,
+    ) -> R<Self> {
+        let gpu = || {
+            #[cfg(windows)]
+            if let Some(hwnd) = surface {
+                return Gpu::direct(hwnd);
+            }
+            Gpu::open()
+        };
+        #[cfg(windows)]
+        let extra_passes = crate::preferences::CURRENT.with_borrow(|p| p.aa || p.lighting());
         let direct = crate::video(path);
         let package = crate::ext(path) == "pkg";
         let p = if package {
@@ -297,7 +335,9 @@ impl Renderer {
                     ))
                 };
                 #[cfg(windows)]
-                if direct || dir.ends_with("3839711244") {
+                if let Some(hwnd) = surface.filter(|_| !direct && !extra_passes) {
+                    Engine::SystemVideo(mf::Reader::open_on(&file, Some(hwnd)).map_err(err)?)
+                } else if direct || dir.ends_with("3839711244") {
                     match mf::Reader::open(&file) {
                         Ok(reader) => Engine::SystemVideo(reader),
                         Err(e) => software().map_err(|_| {
@@ -314,12 +354,12 @@ impl Renderer {
                 software()?
             }
             "web" if dir.join("art/Femme1.gif").is_file() => {
-                let mut g = Gpu::open()?;
+                let mut g = gpu()?;
                 let shelf = shelf::Shelf::open(&mut g, dir)?;
                 Engine::Shelf(g, shelf)
             }
             "web" => {
-                let mut g = Gpu::open()?;
+                let mut g = gpu()?;
                 let model = spine::Model::open(&mut g, dir)?;
                 Engine::Web(g, model)
             }
@@ -327,13 +367,14 @@ impl Renderer {
             "scene"
                 if let Some(hwnd) = surface
                     && dir.ends_with("3854448174")
+                    && !extra_passes
                     && !package
                     && let Ok(stage) = sprites::Stage::open(dir, hwnd) =>
             {
                 Engine::Sprites(Box::new(stage))
             }
             "scene" => {
-                let mut g = Gpu::open()?;
+                let mut g = gpu()?;
                 let scene = if package {
                     Scene::open_coast(&mut g, path)?
                 } else {
@@ -479,7 +520,7 @@ impl Renderer {
                 }
             }
             #[cfg(windows)]
-            Engine::SystemVideo(m) => return m.frame(time, out).map_err(err),
+            Engine::SystemVideo(m) => return m.present(time, out, present.is_none()).map_err(err),
             Engine::Video(m, g) => {
                 if !m.frame(time, out)? {
                     return Ok(false);
@@ -590,7 +631,8 @@ fn frames() {
 #[ignore = "private collection, synthetic audio response"]
 fn reactive_frames() -> R<()> {
     for id in ["3362788632", "3608852543", "3614775101"] {
-        let path = crate::folders::fixtures().join("Collection")
+        let path = crate::folders::fixtures()
+            .join("Collection")
             .join(id)
             .join("project.json");
         let mut r = Renderer::open(&path, true, 1.)?;
@@ -626,7 +668,8 @@ fn resident_memory() -> R<()> {
     for id in ["3653641024", "3148465307", "3148465307", "3653641024"] {
         crate::preferences::CURRENT
             .with_borrow_mut(|o| o.win_decoder = std::env::var_os("CAERASCAPE_TEST_MF").is_some());
-        let path = crate::folders::fixtures().join("Collection")
+        let path = crate::folders::fixtures()
+            .join("Collection")
             .join(id)
             .join("project.json");
         let mut r = Renderer::open(&path, true, 1.)?;
@@ -683,7 +726,8 @@ fn playback_audit() -> R<()> {
             )
         }
     }
-    let path = crate::folders::fixtures().join("Collection")
+    let path = crate::folders::fixtures()
+        .join("Collection")
         .join(&id)
         .join("project.json");
     let mut r = Renderer::open(&path, true, 1.)?;
@@ -874,7 +918,8 @@ fn two_displays() -> R<()> {
     let workers = ["3148465307", "2846548122"].map(|id| {
         std::thread::spawn(move || -> R<()> {
             let mut r = Renderer::open(
-                &crate::folders::fixtures().join("Collection")
+                &crate::folders::fixtures()
+                    .join("Collection")
                     .join(id)
                     .join("project.json"),
                 true,
@@ -972,7 +1017,7 @@ pub(crate) fn test_surface(hwnd: *mut std::ffi::c_void) -> R<()> {
         }
         g.clear(a);
         unsafe {
-            let gl = &g.gl;
+            let gl = g.gl();
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(0, 0, g.screen.w, g.screen.h / 2);
             gl.clear_color(b[0], b[1], b[2], 1.);
@@ -1025,7 +1070,7 @@ fn scene_residency() -> R<()> {
     let mut g = Gpu::open()?;
     sample("GPU");
     let mut scene = Scene::open(&mut g, dir)?;
-    unsafe { g.gl.finish() };
+    unsafe { g.gl().finish() };
     sample("scene");
     let mut s = State {
         dt: 1. / 15.,
@@ -1040,7 +1085,7 @@ fn scene_residency() -> R<()> {
         s.down = i % 90 == 60;
         s.spectrum = [[0.6; 128]; 2];
         scene.draw(&mut g, &s)?;
-        unsafe { g.gl.finish() };
+        unsafe { g.gl().finish() };
         if i % (frames / 10).max(1) == 0 || i + 1 == frames {
             sample(&format!("frame {i}"));
         }
@@ -1049,5 +1094,231 @@ fn scene_residency() -> R<()> {
     sample("scene dropped");
     drop(g);
     sample("GPU dropped");
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "private D3D11 collection and shader pack"]
+fn d3d_collection() -> R<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let mut failures = vec![];
+    let filter = std::env::var("CAERASCAPE_AUDIT_ID").unwrap_or_default();
+    let mut entries = std::fs::read_dir(crate::folders::fixtures().join("Collection"))
+        .map_err(err)?
+        .flatten()
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    let mut checked = 0;
+    for dir in entries {
+        let id = dir.file_name().unwrap().to_string_lossy();
+        if !filter.is_empty() && !filter.contains(&*id) {
+            continue;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1920,
+                1080,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        checked += 1;
+        println!("Checking {id}");
+        let result = (|| -> R<()> {
+            let path = dir.join("project.json");
+            let mut r = Renderer::open_backend(&path, true, 1., Some(hwnd))?;
+            if !r.d3d() {
+                return Err("Missing D3D11 backend".into());
+            }
+            if let Ok(count) = std::env::var("CAERASCAPE_SOAK") {
+                let n = count.parse::<usize>().unwrap();
+                let mut img = image::RgbaImage::default();
+                let cpu = || unsafe {
+                    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::*};
+                    let [mut a, mut b, mut k, mut u] = [FILETIME::default(); 4];
+                    assert_ne!(
+                        GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u),
+                        0
+                    );
+                    let ticks =
+                        |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+                    (ticks(k) + ticks(u)) as f64 / 1e7
+                };
+                let mut start = 0.;
+                for i in 0..n {
+                    if i == 15 {
+                        start = cpu();
+                    }
+                    r.tick_to(
+                        i as f32 / 15.,
+                        Some((800, 450, i % 90 == 5)),
+                        &mut img,
+                        Some(&|_| Ok(())),
+                    )?;
+                    if i + 1 == n
+                        && let Ok(wait) = std::env::var("CAERASCAPE_HOLD")
+                    {
+                        std::thread::sleep(std::time::Duration::from_secs(wait.parse().unwrap()));
+                    }
+                    if i % 100 == 0 || i + 1 == n {
+                        sample(&format!("{i}"));
+                    }
+                    assert!(img.is_empty());
+                }
+                if n > 15 {
+                    let cores = std::thread::available_parallelism().unwrap().get();
+                    println!(
+                        "CPU cost per simulated 15 fps second: {:.3}% of {} processors",
+                        (cpu() - start) * 1500. / ((n - 15) * cores) as f64,
+                        cores
+                    );
+                }
+                return Ok(());
+            }
+            let mut reference = Renderer::open(&path, true, 1.)?;
+            let mut a = image::RgbaImage::default();
+            let mut b = image::RgbaImage::default();
+            let mut previous = None;
+            let mut moving = false;
+            for i in 0..6 {
+                let t = i as f32 * 0.25;
+                let pointer = Some((780 + i * 7, 460, i == 2 && id != "3855712186"));
+                if !r.tick(t, pointer, &mut a)? {
+                    continue;
+                }
+                if let Some(first) = &previous {
+                    moving |= first != &a;
+                } else {
+                    previous = Some(a.clone());
+                }
+                if !reference.tick(t, pointer, &mut b)? {
+                    continue;
+                }
+                if a.dimensions() != b.dimensions() {
+                    let (w, h) = b.dimensions();
+                    let cw = w.min(h * 16 / 9);
+                    let ch = h.min(w * 9 / 16);
+                    let crop = image::imageops::crop_imm(&b, (w - cw) / 2, (h - ch) / 2, cw, ch);
+                    b = image::imageops::resize(
+                        &*crop,
+                        a.width(),
+                        a.height(),
+                        image::imageops::FilterType::Triangle,
+                    );
+                }
+                if a.dimensions() != b.dimensions() {
+                    continue;
+                }
+                let mut sum = 0u64;
+                let mut worst = 0;
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let diff = x.abs_diff(*y);
+                    sum += diff as u64;
+                    worst = worst.max(diff);
+                }
+                let mean = sum as f64 / a.len() as f64;
+                if id == "3459506773" && mean > 0.1 {
+                    return Err(format!("Dark Queen image error {mean}"));
+                }
+                println!("{id} {i} mean {mean:.4} max {worst}");
+                if i == 3 {
+                    for (tag, frame) in [("dx", &a), ("gl", &b)] {
+                        let mut small = image::imageops::thumbnail(frame, 384, 216);
+                        for p in small.pixels_mut() {
+                            p.0.swap(0, 2);
+                        }
+                        small.save(format!("target/{tag}-{id}.png")).map_err(err)?;
+                    }
+                }
+            }
+            if !moving {
+                return Err("No animation".into());
+            }
+            drop(reference);
+            if let Some(g) = r.desktop_gpu() {
+                let count = |g: &Gpu| g.dx.as_ref().unwrap().image_count();
+                let live = count(g);
+                for _ in 0..3 {
+                    g.thumbnail()?;
+                    g.release_preview();
+                    assert_eq!(count(g), live, "Preview texture retained");
+                    g.upload_rgba("test-replace", &[0u8; 64][..], 4, 4)?;
+                    g.upload_rgba("test-replace", &[0u8; 64][..], 4, 4)?;
+                    assert!(g.upload_rgba("test-replace", &[0u8; 4][..], 4, 4).is_err());
+                    g.release_image("test-replace");
+                    assert_eq!(count(g), live, "Stale texture retained");
+                }
+            }
+            if id == "3459506773" {
+                let saved = crate::preferences::CURRENT.with_borrow(Clone::clone);
+                let mut lit = saved.clone();
+                lit.aa = true;
+                lit.shadow = 2;
+                lit.occlusion = 2;
+                lit.volume_light = 2;
+                lit.soft = true;
+                crate::preferences::CURRENT.set(lit);
+                {
+                    let gpu = r.desktop_gpu().unwrap();
+                    gpu.lighting = Some(
+                        crate::preferences::CURRENT
+                            .with_borrow(|p| lighting::Lighting::new(gpu, p))?,
+                    );
+                }
+                let mut reference = Renderer::open(&path, true, 1.)?;
+                r.tick(1.5, None, &mut a)?;
+                reference.tick(1.5, None, &mut b)?;
+                crate::preferences::CURRENT.set(saved);
+                let delta = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(&x, &y)| x.abs_diff(y) as u64)
+                    .sum::<u64>() as f64
+                    / a.len() as f64;
+                println!("Lighting and AA mean {delta:.4}");
+                if delta > 0.2 {
+                    return Err("Lighting mismatch".into());
+                }
+            }
+            if let Engine::Shelf(g, shelf) = &mut r.engine {
+                shelf::exercise_controls(g, shelf)?;
+            }
+            if let Engine::Web(..) = &r.engine {
+                for i in 0..165 {
+                    r.tick_to(
+                        1.5 + i as f32 * 0.15,
+                        Some((940, 710, i == 145)),
+                        &mut a,
+                        Some(&|_| Ok(())),
+                    )?;
+                }
+                if let Engine::Web(_, model) = &r.engine {
+                    assert!(model.dialogue_triggered(), "D3D Spine dialogue missing");
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        if let Err(e) = result {
+            println!("{id} ERROR {e}");
+            failures.push((id.into_owned(), e));
+        }
+    }
+    assert!(checked > 0, "No D3D11 projects selected");
+    assert!(failures.is_empty(), "{failures:?}");
     Ok(())
 }

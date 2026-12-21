@@ -145,6 +145,15 @@ impl Gpu {
             );
         }
         #[cfg(windows)]
+        if let Some(dx) = &self.dx {
+            return dx.finish(
+                self.blit.dx.as_ref().unwrap(),
+                self.screen,
+                out,
+                present.is_none(),
+            );
+        }
+        #[cfg(windows)]
         if self.present_gpu() && present.is_some() {
             if !out.is_empty() {
                 *out = image::RgbaImage::default();

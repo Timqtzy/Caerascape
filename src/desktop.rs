@@ -80,11 +80,10 @@ impl Player {
             let hwnd = desktop.host.0;
             #[cfg(windows)]
             let surface = ((width, height) == (display.w, display.h)
+                && (s.cover || !path.parent().is_some_and(|d| d.ends_with("3839711244")))
                 && !s.flip
                 && !crate::controls::changed(&s)
                 && !s.options.vram_guard
-                && !s.options.aa
-                && !s.options.lighting()
                 && ["CAERASCAPE_GDI", "CAERASCAPE_DCOMP", "CAERASCAPE_GL"]
                     .iter()
                     .all(|k| std::env::var_os(k).is_none()))
@@ -270,7 +269,7 @@ impl Player {
                     let tick = host.tick(&display, &s, &mut buffer, present);
                     #[cfg(windows)]
                     if let Err(e) = &tick
-                        && host.renderer.sprites()
+                        && host.renderer.d3d()
                     {
                         // The compositor or adapter can disappear on resume.
                         eprintln!("Direct3D presentation stopped: {e}. Retrying with OpenGL.");
@@ -283,7 +282,7 @@ impl Player {
                     }
                     if tick? {
                         #[cfg(windows)]
-                        let painted_on_gpu = host.renderer.sprites();
+                        let painted_on_gpu = host.renderer.d3d();
                         #[cfg(not(windows))]
                         let painted_on_gpu = false;
                         if !buffer.is_empty() && !painted_on_gpu {
