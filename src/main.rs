@@ -10,6 +10,8 @@ mod personalize;
 mod policy;
 mod preferences;
 mod scene;
+#[cfg(target_os = "linux")]
+mod startup;
 use desktop::Player;
 use eframe::egui::*;
 use media::*;
@@ -379,6 +381,9 @@ impl App {
         let pending = gnome::session() && a.lib.pending_gnome.is_some();
         #[cfg(not(target_os = "linux"))]
         let pending = false;
+        #[cfg(target_os = "linux")]
+        let resume = !background && (resume || pending || startup::enabled());
+        #[cfg(not(target_os = "linux"))]
         let resume = resume || pending;
         if resume {
             a.restore();
@@ -1512,9 +1517,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+    #[cfg(target_os = "linux")]
+    match std::env::args().nth(1).as_deref() {
+        Some("--enable-autostart") => {
+            startup::set_enabled(true)?;
+            println!("Caerascape will restore saved wallpapers at sign-in.");
+            return Ok(());
+        }
+        Some("--disable-autostart") => {
+            startup::set_enabled(false)?;
+            println!("Caerascape sign-in startup disabled.");
+            return Ok(());
+        }
+        _ => {}
+    }
     let dir = data_dir();
     migrate_library(&dir)?;
     let paths = install(&dir)?;
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--background") {
+        startup::background(paths)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    let ownership = startup::manager(&dir)?;
     #[cfg(windows)]
     let prior = {
         let tray = tray::Tray::new();
@@ -1557,6 +1583,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }),
     )?;
+    #[cfg(target_os = "linux")]
+    {
+        drop(ownership);
+        startup::resume_after_close()?;
+    }
     Ok(())
 }
 
