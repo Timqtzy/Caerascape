@@ -1,14 +1,16 @@
 # Caerascape
 
-Caerascape is a Rust wallpaper manager with independent display playback, a local Steam Workshop browser and a wallpaper editor.
-
-![Caerascape gallery](preview.png)
+Caerascape is a Rust wallpaper manager with independent display playback, playlists and a local Steam Workshop browser.
 
 ## Offline collection
 
 The private build opens on **Workshop**. Keep both **Collection** and **Shared** next to the executable. Pick a wallpaper, select a display and press **Apply to display**. The Workshop sidebar includes playback controls and **Add to playlist**. Stop other wallpaper apps if they cover the desktop layer. Caerascape needs neither Steam nor Wallpaper Engine to play the 14 local items.
 
 ## Settings
+
+Open **Settings → Engine status** for a platform-specific checklist. **Check again** refreshes it after setup or downloads. **Copy report** copies the current results, including missing Workshop IDs, without library paths. On Linux, `./caerascape --engine-status` runs the same checks in the terminal. The checklist reports saved settings and local files. It does not install software or test playback by taking over the desktop.
+
+**Live performance** samples once a second while Engine status is open. Use **Reset measurements** to start a fresh average and peak. App CPU and resident RAM include the GUI and internal renderer, excluding external players and the desktop compositor. CPU percentages use total machine capacity. FPS counts frames produced by the internal player per display. Still images and external playback have no FPS reading. GPU load, VRAM and temperature cover the first NVIDIA device through NVML or a supported Linux DRM device. A dash indicates a pending or unavailable sensor.
 
 Open **Settings** at the top right or press **Ctrl+,** while the manager is focused. **OK** saves the global preferences and reloads active players when preferences change. **Cancel** discards the dialog edits. Reset preserves your startup entry, display assignments and playlists.
 
@@ -35,7 +37,7 @@ Icon opacity and Windows client-area animation changes last until reset or norma
 
 Optional speaker analysis for reactive scenes processes other applications' output locally in memory. It never opens a microphone or saves audio. Device reload follows the default multimedia endpoint. The media blocklist affects the playback pause rule only. Playback logging is capped near 1 MiB in playback.log in the app data folder.
 
-In Workshop or Library, edit wallpaper settings and click **Apply to display**. Scheme color fills the margins in Fit mode. Presets store Caerascape settings as JSON. Playlists save local file paths and the interval. Loading a playlist replaces the selected display’s queue when playable entries are found. External players have fewer filter options.
+In Workshop or Library, adjust playback settings and click **Apply to display**. Scheme color fills the margins in Fit mode. Presets store Caerascape settings as JSON. Playlists save local file paths and the interval. Loading a playlist replaces the selected display’s queue when playable entries are found. External players have fewer filter options.
 
 ## Native playback
 
@@ -50,7 +52,7 @@ Use the **Caerascape-Native** build and keep its Collection and Shared folders b
 ### Additional Workshop projects
 
 - Femme Soul uses the native scene renderer and live clock. The media widget does not show system track metadata.
-- Subaru × Supra uses its original coastal shader, animated motion maps, clock and 56 audio levels. A large amount of GPU memory is required for the two 6396 × 7560 textures.
+- Subaru × Supra uses its original coastal shader, animated motion maps, clock and 56 audio levels. At full quality, its two 6396 × 7560 motion maps alone use about 369 MiB of RGBA storage. With post-processing enabled, choose **Settings → Performance → Texture resolution → Up to 2048 px** to reduce those two maps to about 27 MiB combined. Smaller maps can soften details and change the motion. The FPS cap controls how often the renderer draws and sends frames to the desktop.
 - Drunken Goddess Reflux runs the original director script with 45 animated sequences. Choose Comic or Bar in Project controls. Try tapping the character, glasses or illuminated keys. Hand gestures depend on the current dance state. Some effects and sound cues differ. Gallery, disco, custom art and DJ controls are unavailable.
 - Pukey Goddess Shot Trick Interactive uses a native sticker stage. Click a sticker to change it, drag to reposition, or use the bottom arrows for the center sticker. Select a dot for direct access to any of the 20 clips. The original Meter, Tempo and Score scripts control the playback clock when music is detected. The full browser dashboard and custom pack features are unavailable.
 
@@ -69,14 +71,25 @@ This is a collection-specific implementation. Rust implements selected script be
 
 | Linux session | Required playback software |
 | --- | --- |
+| GNOME Shell 51 on Wayland | Bundled Caerascape Desktop extension and GJS. Video files also use FFmpeg. |
 | X11 | [xwinwrap](https://github.com/mmhobi7/xwinwrap) and [mpv](https://mpv.io/installation/) on PATH |
 | wlroots Wayland, including Sway | [mpvpaper](https://github.com/GhostNaN/mpvpaper) with libmpv |
 
-Caerascape selects mpvpaper when WAYLAND_DISPLAY is set and xwinwrap otherwise. GNOME and KDE Wayland sessions are outside the supported target. Other wallpaper managers or desktop icon windows can obscure live backgrounds. Close competing wallpaper players before applying. The Linux file dialog uses the desktop portal. Drag and drop is also supported.
+**GNOME 51 setup** — On GNOME Wayland, **Apply to display** automatically installs and enables the bundled extension for your user account when necessary. If GNOME needs a fresh login, Caerascape saves your selection. Sign out and back in once and reopen Caerascape to start playback automatically. **Cancel pending wallpaper** clears the saved request. You can also run `./caerascape --setup-gnome` to prepare the extension separately. Enable **Start at sign-in** to keep playing after closing the manager. The live wallpaper also appears in Activities and during workspace switches. Stop playback to reveal the previous desktop. Disable **Caerascape Desktop** in GNOME Extensions to turn the integration off. This experimental backend mirrors one 1920 × 1080 stream on all monitors. A running version 1 extension stays at 1600 × 900 until the next login. Videos play silently. For an immediate static background, **Set still wallpaper** saves the first frame and changes the GNOME light and dark backgrounds without requiring the extension.
+
+Other Wayland sessions use mpvpaper. KDE Wayland is outside the supported target. Other wallpaper managers or desktop icon windows can obscure live backgrounds. Close competing wallpaper players before applying. The Linux file dialog uses the desktop portal. Drag and drop is also supported.
 
 ## Displays and playlists
 
 Select a screen in the right panel before applying a wallpaper. Each screen has its own settings, saved choice, playlist and timer. Applying or stopping one screen leaves the others running.
+
+### Linux startup
+
+Enable **Settings → General → Start at sign-in** and click **OK**. After graphical login, Caerascape restores the last wallpaper applied to each display without opening a window. The background player waits for the GNOME extension if needed. Opening the manager takes over playback. Closing it resumes background playback while this option is enabled. **Stop** clears the saved wallpaper for that display.
+
+To measure Linux playback with the manager closed, run `python3 Measure-Caerascape.py` from the source directory. It reads the running background process for five seconds without changing playback. CPU is shown both as a share of the whole machine and with one logical CPU equal to 100%. VmRSS counts all resident pages and PSS divides shared pages among processes. Busy llvmpipe threads indicate CPU rendering. Linux checks direct EGL devices if the default display fails or uses a software renderer. The player keeps software playback available when no hardware device works. Setting `LIBGL_ALWAYS_SOFTWARE=1` skips the direct GPU search. Check **Scene renderer** in `./target/release/caerascape --engine-status` from the same desktop session for the OpenGL driver used by a new context.
+
+The per-user autostart entry points to the current executable. If you move it, run `./caerascape --enable-autostart` from the new location. Use `./caerascape --disable-autostart` to remove the entry. The `--background` option starts the player without a window.
 
 ### Windows tray and startup
 
@@ -92,32 +105,36 @@ On Windows, the selector lists Explorer monitors from left to right. On X11 inst
 
 ## Steam Workshop
 
-Open **Workshop** or launch with `--workshop`. Caerascape scans Steam library folders for Wallpaper Engine subscriptions under `steamapps/workshop/content/431960`. Use **Add folder** for a custom Steam library, content folder or individual item. Use **Browse Steam Workshop** to subscribe via Steam. Wait for Steam to finish downloading, then click **Rescan**. Steam manages downloads, updates and subscriptions.
+Open **Workshop** or launch with `--workshop`. Local projects work without Steam or Wallpaper Engine. Use **Add folder** to select a project containing `project.json` or a collection of project folders. Folder names can be ordinary titles. On Linux, Caerascape also scans `$XDG_DATA_HOME/Caerascape/Workshop` (usually `~/.local/share/Caerascape/Workshop`). For single images or videos use **Open wallpaper**.
 
-**Apply to display** plays the selected source. **Open in library** adds a reference to the file. Portable copies take priority over a Steam subscription with the same ID. Unsubscribing may remove files referenced directly inside Steam folders. Compatibility varies for other packages. The live player uses prepared project folders marked with live.caerascape. Loose PKG imports use a simpler renderer.
+**Optional storage compression on Linux**
 
-On Linux, the Rust scene renderer feeds frames to mpv through xwinwrap on X11 or mpvpaper on wlroots Wayland. Install the appropriate helper even when using the offline collection.
+Under **Settings → General → Storage**, enable **Enable lossless Workshop storage optimizer** and click **OK**. Select a Workshop scene and click **Optimize storage**. The switch starts off and only shows the button. Turning it off hides the button and leaves existing compression in place.
 
-## Editor
+The optimizer runs Btrfs Zstd compression on the selected `.pkg` in the background. It needs a writable Btrfs filesystem and `btrfs-progs`. File contents, image quality, Steam download size and the reported file length stay the same. Physical savings vary. Avoid using it on shared copies or snapshots because rewriting shared blocks can increase disk usage.
 
-![Editor](editor.png)
+**Optional Steam integration**
 
-Open **Editor** or launch with `--editor`. Start with a gradient or choose an image. Drag the glow on the canvas and adjust the colors, exposure and stars. For a photo, increase Tint to reveal the gradient and glow. Use Zoom and Pan to frame it. **Save to library** creates a new wallpaper and a design file. **Edit wallpaper** reopens the design. The original photo must remain available. Imported GIFs supply their first frame. Package and video editing are unavailable.
+1. Open **My subscriptions** in your browser and sign in to Steam there. In **Subscriptions**, paste item links or numeric IDs, or use **Import files** to select saved HTML pages or text lists. Save each page separately. Caerascape extracts item links from the supplied pages and keeps a local list of unique IDs. It does not synchronize changes to your Steam account.
+2. For a missing item, choose **Copy download command**. On Linux, click **Open Steam console**, paste the command and press Enter. Steam decides whether your account can download the file. A license may be required. Removing a link affects only Caerascape.
+3. The open Workshop tab checks the local collection folder and Steam libraries for changes every five seconds. Steam content is read from `steamapps/workshop/content/431960`. Use **Rescan** for manual refresh or **Add folder** if Steam reports a different download directory. Run `./caerascape --workshop-status` to check the default local and Steam folders without opening the manager.
 
-Still PNGs are 1920 × 1080 and animated GIFs are 800 × 450 with 48 frames over 4.8 seconds. Portrait mode swaps width and height.
+**Apply to display** plays the selected source. **Open in library** adds a reference to the file. Portable copies take priority over a Steam subscription with the same ID. Unsubscribing may remove files referenced directly inside Steam folders. Compatibility varies for other packages. The live player uses prepared project folders marked with live.caerascape. Shiokaze packages use their embedded OpenGL effect and raw texture atlases directly when **Settings → Performance → Post-processing** is enabled. Other loose PKG imports use a simpler renderer.
+
+On Linux, the Rust scene renderer feeds frames to the bundled GNOME 51 extension, mpv through xwinwrap on X11 or mpvpaper on wlroots Wayland.
 
 ## Library
 
 1. Select a scene or choose **Import files**. Supported extensions include PKG, GIF, JPEG, JPG, PNG, BMP, WebP, MP4, MKV, WebM and MOV. Videos have a placeholder in the library and play silently on the desktop. WebP preview is static.
 2. Set playback speed, Cover or Fit, and Mirror. Select **Apply to display** to send these settings to the desktop. The preview is independent of the running wallpaper until you apply again.
 3. For automatic rotation, choose **Add to playlist** on each item in order. Open **Playlist**, set the minutes per wallpaper and choose **Play**. The timer is managed by the UI and may pause when the desktop suspends minimized apps.
-4. Leave Caerascape running. Use **Stop** to remove the selected wallpaper layer. On Windows, use **Quit Caerascape** from the tray to exit. The saved system background is left in place. Reapply after display layout changes or Explorer restarts.
+4. Use **Stop** to remove the selected wallpaper layer. On Windows, use **Quit Caerascape** from the tray to exit. The saved system background is left in place. Reapply after display layout changes or Explorer restarts.
 
 
 
 ## Storage and limits
 
-The library stores file paths and per-display playback controls. Removing an import keeps the original file. Keep imported files in their original locations. Settings, saved designs and six generated 640 × 360 looping pixel-art scenes live in `%LOCALAPPDATA%\Caerascape` on Windows or `$XDG_DATA_HOME/Caerascape` (default `~/.local/share/Caerascape`) on Linux. The app decodes GIFs into memory and limits each clip to 384 MiB of decoded pixel data. Use video for longer animations.
+The library stores file paths and per-display playback controls. Removing an import keeps the original file. Keep imported files in their original locations. Settings and six generated 640 × 360 looping pixel-art scenes live in `%LOCALAPPDATA%\Caerascape` on Windows or `$XDG_DATA_HOME/Caerascape` (default `~/.local/share/Caerascape`) on Linux. The app decodes GIFs into memory and limits each clip to 384 MiB of decoded pixel data. Use video for longer animations.
 
 ## Build locally
 
