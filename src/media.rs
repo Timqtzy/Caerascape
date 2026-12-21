@@ -117,6 +117,15 @@ pub struct Clip {
     pub start: Instant,
 }
 impl Clip {
+    #[cfg(windows)]
+    pub fn placeholder() -> Self {
+        Self {
+            frames: vec![],
+            live: None,
+            total: 0,
+            start: Instant::now(),
+        }
+    }
     pub fn read(p: &Path) -> Result<Self, String> {
         let mut clip = Self {
             frames: vec![],

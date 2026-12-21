@@ -76,6 +76,9 @@ fn prepare_live() {
                     image
                 };
                 image.save(dir.join(&key)).unwrap();
+                if let Some(blocks) = original_blocks(b, image.dimensions()) {
+                    save_blocks(&dir.join(&key), &blocks).unwrap();
+                }
                 serde_json::json!({"url":key,"w":w,"h":h})
             } else if name.ends_with(".ttf")
                 || name.ends_with(".otf")
@@ -119,7 +122,7 @@ impl Package {
         file.read_exact(&mut header)
             .map_err(|_| "Incomplete package")?;
         if &header[4..8] != b"PKGV" {
-            return Err("Expected a Workshop PKG".into());
+            return Err("Expected a scene PKG".into());
         }
         let count = word(&header, 12)?;
         if count > 20000 {
@@ -750,7 +753,7 @@ mod tests {
     #[ignore = "private local collection"]
     fn scenes() {
         let mut count = 0;
-        for entry in std::fs::read_dir("Caerascape-Native/Collection").unwrap() {
+        for entry in std::fs::read_dir(crate::folders::fixtures().join("Collection")).unwrap() {
             let dir = entry.unwrap().path();
             let p = dir.join("scene.pkg");
             if !p.exists() {
@@ -781,4 +784,129 @@ mod tests {
         }
         assert_eq!(count, 7);
     }
+}
+
+// Hash the encoded source in bounded reads so any edit invalidates its companion.
+// DefaultHasher changes across Rust versions are harmless cache misses.
+pub(crate) fn texture_hash(file: &Path) -> std::io::Result<u64> {
+    use std::hash::Hasher;
+    let mut file = File::open(file)?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut chunk = [0u8; 32768];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(hash.finish());
+        }
+        hash.write(&chunk[..n]);
+    }
+}
+pub(crate) fn block_hash(source: u64, w: u32, h: u32, data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (source, w, h, data).hash(&mut hash);
+    hash.finish()
+}
+// Only unpadded single-frame TEXB0002 BC3 assets qualify. No recompression.
+#[cfg(test)]
+fn original_blocks(b: &[u8], (w, h): (u32, u32)) -> Option<Vec<u8>> {
+    let n = w as usize * h as usize;
+    if b.get(46..54)? != b"TEXB0002"
+        || word(b, 18).ok()? != 4
+        || word(b, 55).ok()? != 1
+        || word(b, 59).ok()? != 1
+        || w % 4 != 0
+        || h % 4 != 0
+        || n < 262144
+        || n > 4096 * 4096
+        || word(b, 63).ok()? != w as usize
+        || word(b, 67).ok()? != h as usize
+        || word(b, 71).ok()? != 1
+        || word(b, 75).ok()? != n
+    {
+        return None;
+    }
+    let data = lz4_flex::block::decompress(b.get(83..83 + word(b, 79).ok()?)?, n).ok()?;
+    (data.len() == n).then_some(data)
+}
+#[cfg(test)]
+fn save_blocks(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let (w, h) = image::image_dimensions(path).map_err(std::io::Error::other)?;
+    let hash = block_hash(texture_hash(path)?, w, h, data);
+    let mut file = File::create(path.with_extension("bc3"))?;
+    file.write_all(&hash.to_le_bytes())?;
+    file.write_all(data)
+}
+#[test]
+#[ignore = "optional original local package for an existing prepared collection"]
+fn verify_original_blocks() -> Result<()> {
+    let Ok(pkg) = std::env::var("CAERASCAPE_BC3_PACKAGE") else {
+        return Ok(());
+    };
+    let path = Path::new(&pkg);
+    let id = path
+        .parent()
+        .and_then(Path::file_name)
+        .ok_or("Project ID required")?;
+    let dir = Path::new("Caerascape-Native/Collection").join(id);
+    let d: Value =
+        serde_json::from_reader(File::open(dir.join("resources.json")).unwrap()).unwrap();
+    let mut package = Package::open(path)?;
+    let mut count = 0;
+    for (name, entry) in d.as_object().unwrap() {
+        let Some(file) = entry["url"].as_str() else {
+            continue;
+        };
+        if !name.ends_with(".tex")
+            || !file.starts_with("asset")
+            || !file.ends_with(".png")
+            || file.contains(['/', '\\', ':'])
+        {
+            continue;
+        }
+        let path = dir.join(file);
+        let size = image::image_dimensions(&path).map_err(|e| e.to_string())?;
+        if size.0 as u64 * (size.1 as u64) < 262144 {
+            continue;
+        }
+        let Some(b) = package.get(name)? else {
+            continue;
+        };
+        let Some(blocks) = original_blocks(&b, size) else {
+            continue;
+        };
+        if image::open(&path).unwrap().into_rgba8() != texture(&b)? {
+            continue;
+        }
+        if std::env::var_os("CAERASCAPE_WRITE_BC3").is_some()
+            && !path.with_extension("bc3").exists()
+        {
+            save_blocks(&path, &blocks).map_err(|e| e.to_string())?;
+        }
+        println!("Verified {name} {size:?}");
+        count += 1;
+    }
+    assert!(count > 0);
+    println!("Matched {count} original textures");
+    Ok(())
+}
+
+pub(crate) fn checked_blocks(path: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w % 4 != 0 || h % 4 != 0 || w.max(h) > 4096 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path.with_extension("bc3")).ok()?;
+    let size = (w * h) as usize;
+    if file.metadata().ok()?.len() != size as u64 + 8 {
+        return None;
+    }
+    let mut check = [0; 8];
+    file.read_exact(&mut check).ok()?;
+    let mut blocks = vec![0; size];
+    file.read_exact(&mut blocks).ok()?;
+    if block_hash(texture_hash(path).ok()?, w, h, &blocks) != u64::from_le_bytes(check) {
+        return None;
+    }
+    Some(blocks)
 }

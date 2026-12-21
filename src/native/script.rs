@@ -26,12 +26,13 @@ impl Script {
         })?;
         Ok(Self { context, deadline })
     }
-    pub fn tick<T: serde::de::DeserializeOwned>(&self, input: V) -> R<T> {
+    pub fn tick<T: serde::de::DeserializeOwned>(&self, input: impl serde::Serialize) -> R<T> {
         self.deadline
             .set(Instant::now() + Duration::from_millis(45));
+        let raw = serde_json::to_string(&input).map_err(err)?;
         let data = self.context.with(|ctx| {
             let f: rquickjs::Function = ctx.globals().get("__tick").map_err(err)?;
-            f.call::<_, String>((input.to_string(),))
+            f.call::<_, String>((raw,))
                 .catch(&ctx)
                 .map_err(|e| format!("Updating script: {e:?}"))
         })?;

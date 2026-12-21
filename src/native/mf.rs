@@ -191,7 +191,7 @@ impl Reader {
 #[test]
 #[ignore = "Media Foundation with local video"]
 fn hardware_video() {
-    let dir = std::path::Path::new("Caerascape-Native/Collection/3148465307");
+    let dir = &crate::folders::fixtures().join("Collection/3148465307");
     let p = std::fs::read_dir(dir)
         .unwrap()
         .flatten()

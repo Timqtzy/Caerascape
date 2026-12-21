@@ -248,8 +248,17 @@ pub fn load(gpu: &mut Gpu, dir: &Path, d: &V, name: &str) -> R<Tex> {
             num(&data["h"], 0.) as _,
         );
     }
+    let repeat = [
+        "noise", "phase", "normal", "pattern/", "util/", "effects/", "panels",
+    ]
+    .iter()
+    .any(|s| name.contains(s));
     let img = if let Some(file) = data["url"].as_str() {
-        image::open(local(dir, file)?).map_err(err)?.into_rgba8()
+        let path = local(dir, file)?;
+        if let Some(texture) = gpu.stream_png(name, &path, repeat)? {
+            return Ok(texture);
+        }
+        image::open(path).map_err(err)?.into_rgba8()
     } else if let Some(texture) = atlas::load(gpu, dir, name)? {
         return Ok(texture);
     } else if name.starts_with("particle/") {
@@ -311,15 +320,7 @@ pub fn load(gpu: &mut Gpu, dir: &Path, d: &V, name: &str) -> R<Tex> {
     } else {
         img
     };
-    gpu.image(
-        name,
-        &img,
-        [
-            "noise", "phase", "normal", "pattern/", "util/", "effects/", "panels",
-        ]
-        .iter()
-        .any(|s| name.contains(s)),
-    )
+    gpu.image(name, &img, repeat)
 }
 fn translate(code: &str, flags: &str, vert: bool) -> String {
     let mut src = code

@@ -11,7 +11,17 @@ mod platform {
         System::LibraryLoader::*,
         UI::WindowsAndMessaging::*,
     };
-    pub struct Surface(HWND, HDC, HGLRC);
+    struct Desktop {
+        hwnd: HWND,
+        dc: HDC,
+        width: i32,
+        height: i32,
+        flip: bool,
+        cover: bool,
+        smooth: bool,
+        scheme: [u8; 3],
+    }
+    pub struct Surface(HWND, HDC, HGLRC, Option<Desktop>);
     impl Surface {
         pub fn open() -> Result<(Self, glow::Context), String> {
             unsafe {
@@ -33,7 +43,7 @@ mod platform {
                     return Err("Cannot create OpenGL host".into());
                 }
                 let dc = GetDC(window);
-                let mut surface = Self(window, dc, null_mut());
+                let mut surface = Self(window, dc, null_mut(), None);
                 let format = PIXELFORMATDESCRIPTOR {
                     nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
                     nVersion: 1,
@@ -63,12 +73,114 @@ mod platform {
             }
         }
     }
+    impl Surface {
+        // Keep the offscreen DC available in case the desktop is recreated.
+        pub fn attach(&mut self, hwnd: HWND, settings: &crate::Settings) -> bool {
+            unsafe {
+                let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+                if GetClientRect(hwnd, &mut bounds) == 0 || bounds.right <= 0 || bounds.bottom <= 0
+                {
+                    return false;
+                }
+                let dc = GetDC(hwnd);
+                if dc.is_null() {
+                    return false;
+                }
+                let fmt = GetPixelFormat(self.1);
+                let mut p = PIXELFORMATDESCRIPTOR::default();
+                let old = GetPixelFormat(dc);
+                if fmt > 0
+                    && (old == fmt
+                        || (old == 0
+                            && DescribePixelFormat(dc, fmt, size_of_val(&p) as _, &mut p) != 0
+                            && SetPixelFormat(dc, fmt, &p) != 0))
+                    && wglMakeCurrent(dc, self.2) != 0
+                {
+                    self.3 = Some(Desktop {
+                        hwnd,
+                        dc,
+                        width: bounds.right,
+                        height: bounds.bottom,
+                        flip: settings.flip,
+                        cover: settings.cover,
+                        smooth: settings.options.smooth,
+                        scheme: settings.scheme,
+                    });
+                    return true;
+                }
+                ReleaseDC(hwnd, dc);
+                wglMakeCurrent(self.1, self.2);
+                false
+            }
+        }
+        pub fn attached(&self) -> bool {
+            self.3.is_some()
+        }
+        pub fn present(&mut self, gl: &glow::Context, screen: super::super::gpu::Tex) -> bool {
+            use glow::HasContext;
+            let Some(dst) = self.3.as_ref() else {
+                return false;
+            };
+            unsafe {
+                let (w, h) = (screen.w, screen.h);
+                let (sx, sy) = (dst.width as f32 / w as f32, dst.height as f32 / h as f32);
+                let scale = if dst.cover { sx.max(sy) } else { sx.min(sy) };
+                let (dw, dh) = (
+                    (w as f32 * scale).round() as i32,
+                    (h as f32 * scale).round() as i32,
+                );
+                let left = (dst.width - dw) / 2;
+                let top = (dst.height - dh) / 2;
+                let bottom = dst.height - top - dh;
+                let (x, right) = if dst.flip {
+                    (left + dw, left)
+                } else {
+                    (left, left + dw)
+                };
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen.fb);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                if dw < dst.width || dh < dst.height {
+                    let [r, g, b] = dst.scheme.map(|v| v as f32 / 255.);
+                    gl.clear_color(r, g, b, 1.);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                let filter = if dst.smooth && (dw, dh) != (w, h) {
+                    glow::LINEAR
+                } else {
+                    glow::NEAREST
+                };
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    w,
+                    h,
+                    x,
+                    bottom,
+                    right,
+                    bottom + dh,
+                    glow::COLOR_BUFFER_BIT,
+                    filter,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, screen.fb);
+                if SwapBuffers(dst.dc) != 0 {
+                    return true;
+                }
+                wglMakeCurrent(self.1, self.2);
+                ReleaseDC(dst.hwnd, dst.dc);
+                self.3 = None;
+                false
+            }
+        }
+    }
     impl Drop for Surface {
         fn drop(&mut self) {
             unsafe {
                 if !self.2.is_null() {
                     wglMakeCurrent(null_mut(), null_mut());
                     wglDeleteContext(self.2);
+                }
+                if let Some(dst) = self.3.take() {
+                    ReleaseDC(dst.hwnd, dst.dc);
                 }
                 ReleaseDC(self.0, self.1);
                 DestroyWindow(self.0);

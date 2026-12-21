@@ -22,10 +22,13 @@ pub struct Shader {
     uniforms: Vec<(g::ActiveUniform, g::UniformLocation)>,
 }
 pub struct Gpu {
+    #[cfg(windows)]
+    pub(super) presenter: Option<super::composition::Presenter>,
+    allocated: std::cell::Cell<bool>,
     pub aa: Option<Shader>,
     blend_program: Option<Shader>,
     pub lighting: Option<lighting::Lighting>,
-    gl: g::Context,
+    pub(super) gl: g::Context,
     pub screen: Tex,
     pub blit: Shader,
     pack: g::Buffer,
@@ -75,6 +78,85 @@ fn texture_index(name: &str) -> usize {
         .filter(|v| v.is_ascii_digit())
         .map_or(0, |v| (v - b'0') as usize)
 }
+// Only cache the fixed, built-in sprite program. A warm start can avoid
+// loading the driver compiler altogether for scenes without custom shaders.
+#[cfg(windows)]
+struct BlitCache {
+    path: PathBuf,
+    key: u64,
+}
+#[cfg(windows)]
+impl BlitCache {
+    fn hash(value: impl std::hash::Hash) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hash);
+        hash.finish()
+    }
+    fn new(gl: &g::Context, v: &str, f: &str) -> Option<Self> {
+        if (gl.version().major, gl.version().minor) < (4, 1)
+            || unsafe { gl.get_parameter_i32(g::NUM_PROGRAM_BINARY_FORMATS) } <= 0
+        {
+            return None;
+        }
+        let driver =
+            [g::VENDOR, g::RENDERER, g::VERSION].map(|p| unsafe { gl.get_parameter_string(p) });
+        let key = Self::hash((driver, v, f));
+        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Caerascape");
+        Some(Self {
+            path: root.join("sprite-v1.bin"),
+            key,
+        })
+    }
+    fn decode(&self, bytes: &[u8]) -> Option<g::ProgramBinary> {
+        let (header, code) = bytes.split_at_checked(12)?;
+        let format = u32::from_le_bytes(header[..4].try_into().ok()?);
+        let check = u64::from_le_bytes(header[4..].try_into().ok()?);
+        if code.is_empty() || Self::hash((self.key, format, code)) != check {
+            return None;
+        }
+        Some(g::ProgramBinary {
+            format,
+            buffer: code.to_vec(),
+        })
+    }
+    fn load(&self, gl: &g::Context, program: g::Program) -> bool {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if file.take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 1024 * 1024
+        {
+            return false;
+        }
+        let Some(binary) = self.decode(&bytes) else {
+            return false;
+        };
+        unsafe {
+            gl.program_binary(program, &binary);
+            gl.get_error() == g::NO_ERROR && gl.get_program_link_status(program)
+        }
+    }
+    fn store(&self, gl: &g::Context, program: g::Program) {
+        let Some(b) = (unsafe { gl.get_program_binary(program) }) else {
+            return;
+        };
+        if b.buffer.is_empty() || b.buffer.len() + 12 > 1024 * 1024 {
+            return;
+        }
+        let check = Self::hash((self.key, b.format, b.buffer.as_slice()));
+        let bytes = [
+            b.format.to_le_bytes().as_slice(),
+            &check.to_le_bytes(),
+            &b.buffer,
+        ]
+        .concat();
+        // Readers reject incomplete writes. A failed write is just a cache miss.
+        let _ = std::fs::write(&self.path, bytes);
+    }
+}
+
 impl Shader {
     pub fn uses_texture(&self, index: usize) -> bool {
         self.uniforms
@@ -105,29 +187,57 @@ impl Shader {
         });
     }
     pub fn new(gl: &g::Context, v: &str, f: &str) -> R<Self> {
+        Self::link(gl, v, f, false)
+    }
+    fn link(
+        gl: &g::Context,
+        v: &str,
+        f: &str,
+        #[cfg_attr(not(windows), allow(unused_variables))] builtin: bool,
+    ) -> R<Self> {
         unsafe {
             let id = gl.create_program()?;
-            let mut stages = Vec::new();
-            for (kind, code) in [(g::VERTEX_SHADER, v), (g::FRAGMENT_SHADER, f)] {
-                let sh = gl.create_shader(kind)?;
-                gl.shader_source(sh, code);
-                gl.compile_shader(sh);
-                if !gl.get_shader_compile_status(sh) {
-                    return Err(gl.get_shader_info_log(sh));
+            #[cfg(windows)]
+            let cache = if builtin {
+                BlitCache::new(gl, v, f)
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            let linked = cache.as_ref().is_some_and(|cache| cache.load(gl, id));
+            #[cfg(not(windows))]
+            let linked = false;
+            if !linked {
+                #[cfg(windows)]
+                if cache.is_some() {
+                    gl.program_binary_retrievable_hint(id, true);
                 }
-                gl.attach_shader(id, sh);
-                stages.push(sh);
-                gl.delete_shader(sh);
-            }
-            gl.bind_attrib_location(id, 0, "a_Position");
-            gl.bind_attrib_location(id, 1, "a_TexCoord");
-            gl.bind_attrib_location(id, 2, "a_SpriteTint");
-            gl.link_program(id);
-            for sh in stages {
-                gl.detach_shader(id, sh);
-            }
-            if !gl.get_program_link_status(id) {
-                return Err(gl.get_program_info_log(id));
+                let mut stages = Vec::new();
+                for (kind, code) in [(g::VERTEX_SHADER, v), (g::FRAGMENT_SHADER, f)] {
+                    let sh = gl.create_shader(kind)?;
+                    gl.shader_source(sh, code);
+                    gl.compile_shader(sh);
+                    if !gl.get_shader_compile_status(sh) {
+                        return Err(gl.get_shader_info_log(sh));
+                    }
+                    gl.attach_shader(id, sh);
+                    stages.push(sh);
+                    gl.delete_shader(sh);
+                }
+                gl.bind_attrib_location(id, 0, "a_Position");
+                gl.bind_attrib_location(id, 1, "a_TexCoord");
+                gl.bind_attrib_location(id, 2, "a_SpriteTint");
+                gl.link_program(id);
+                for sh in stages {
+                    gl.detach_shader(id, sh);
+                }
+                if !gl.get_program_link_status(id) {
+                    return Err(gl.get_program_info_log(id));
+                }
+                #[cfg(windows)]
+                if let Some(cache) = cache {
+                    cache.store(gl, id);
+                }
             }
             gl.use_program(Some(id));
             let uniforms = (0..gl.get_active_uniforms(id))
@@ -171,6 +281,10 @@ fn mask_format(bytes: &[u8]) -> (u32, u32) {
         if red { g::RED } else { g::ZERO },
     )
 }
+fn mask_key(key: &str) -> bool {
+    key.contains("masks/") || key.ends_with(" mask") || key.starts_with("pattern/")
+}
+
 enum Layout {
     Stream,
     Color,
@@ -289,10 +403,11 @@ impl Gpu {
             if (gl.version().major, gl.version().minor) < (3, 3) {
                 return Err("Caerascape needs desktop OpenGL 3.3".into());
             }
-            let blit = Shader::new(
+            let blit = Shader::link(
                 &gl,
                 "#version 330 core\nin vec2 a_Position;in vec2 a_TexCoord;in vec4 a_SpriteTint;out vec4 color;out vec2 uv;void main(){gl_Position=vec4(a_Position,0.,1.);uv=a_TexCoord;color=a_SpriteTint;}",
                 "#version 330 core\nuniform sampler2D g_Texture0;in vec4 color;in vec2 uv;out vec4 pixel;void main(){pixel=texture(g_Texture0,uv)*color;}",
+                true,
             )?;
             let (w, h) = crate::preferences::CURRENT.with_borrow(|p| p.canvas);
             let screen = texture(&gl, w, h, None, false, Layout::Color)?;
@@ -310,9 +425,6 @@ impl Gpu {
             let geometry = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(geometry));
             let pack = gl.create_buffer()?;
-            gl.bind_buffer(g::PIXEL_PACK_BUFFER, Some(pack));
-            gl.buffer_data_size(g::PIXEL_PACK_BUFFER, w * h * 4, g::STREAM_READ);
-            gl.bind_buffer(g::PIXEL_PACK_BUFFER, None);
             let vbo = gl.create_buffer()?;
             let ibo = gl.create_buffer()?;
             gl.bind_buffer(g::ARRAY_BUFFER, Some(vbo));
@@ -322,6 +434,9 @@ impl Gpu {
                 gl.vertex_attrib_pointer_f32(i, 2, g::FLOAT, false, 16, i as i32 * 8)
             }
             let mut gpu = Self {
+                #[cfg(windows)]
+                presenter: None,
+                allocated: std::cell::Cell::new(false),
                 aa: None,
                 blend_program: None,
                 lighting: None,
@@ -379,14 +494,103 @@ impl Gpu {
             let img = reduce_rgba(&mut file, w as u32, h as u32, width, height)?;
             return self.image(key, &img, false);
         }
+        self.upload_strips(key, w, h, false, |bytes| {
+            file.read_exact(bytes).map_err(err)
+        })
+    }
+
+    // Keep full-size, non-interlaced RGBA textures in GPU memory without
+    // materializing the entire uncompressed image on the CPU first.
+    pub fn stream_png(&mut self, key: &str, path: &Path, repeat: bool) -> R<Option<Tex>> {
+        if mask_key(key) || crate::ext(path) != "png" {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(path).map_err(err)?;
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder.read_info().map_err(err)?;
+        let info = reader.info();
+        let (w, h) = (info.width, info.height);
+        if info.interlaced
+            || info.animation_control.is_some()
+            || reader.output_color_type() != (png::ColorType::Rgba, png::BitDepth::Eight)
+            || fx::texture_size(w, h) != (w, h)
+            || u64::from(w) * u64::from(h) < 256 * 1024
+        {
+            return Ok(None);
+        }
+        if let Some(tex) = self.original_texture(key, path, w, h, repeat) {
+            return Ok(Some(tex));
+        }
+        let mut remaining = h;
+        self.upload_strips(key, w as _, h as _, repeat, |strip| {
+            for dst in strip.chunks_exact_mut(w as usize * 4) {
+                let row = reader.next_row().map_err(err)?.ok_or("Incomplete PNG")?;
+                dst.copy_from_slice(row.data());
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                reader.finish().map_err(err)?;
+            }
+            Ok(())
+        })
+        .map(Some)
+    }
+
+    fn original_texture(
+        &mut self,
+        key: &str,
+        path: &Path,
+        w: u32,
+        h: u32,
+        repeat: bool,
+    ) -> Option<Tex> {
         let gl = &self.gl;
-        let t = texture(gl, w, h, None, false, Layout::Stream)?;
+        if !gl
+            .supported_extensions()
+            .contains("GL_EXT_texture_compression_s3tc")
+            || w % 4 != 0
+            || h % 4 != 0
+            || w.max(h) > 4096
+        {
+            return None;
+        }
+        let blocks = crate::scene::checked_blocks(path, w, h)?;
+        let t = self.action_page(key, w as _, h as _, &blocks).ok()?;
+        unsafe {
+            if repeat {
+                for k in [g::TEXTURE_WRAP_S, g::TEXTURE_WRAP_T] {
+                    self.gl.tex_parameter_i32(g::TEXTURE_2D, k, g::REPEAT as _);
+                }
+            }
+            if self.gl.get_error() != g::NO_ERROR {
+                self.release_image(key);
+                return None;
+            }
+        }
+        Some(t)
+    }
+
+    fn upload_strips(
+        &mut self,
+        key: &str,
+        w: i32,
+        h: i32,
+        repeat: bool,
+        mut fill: impl FnMut(&mut [u8]) -> R<()>,
+    ) -> R<Tex> {
+        let gl = &self.gl;
+        let t = texture(gl, w, h, None, repeat, Layout::Stream)?;
         let stride = w as usize * 4;
         let mut strip = vec![0; stride * 64];
         for y in (0..h).step_by(64) {
             let rows = (h - y).min(64);
             let bytes = &mut strip[..stride * rows as usize];
-            file.read_exact(bytes).map_err(err)?;
+            if let Err(e) = fill(bytes) {
+                unsafe { gl.delete_texture(t.id) };
+                return Err(e);
+            }
             unsafe {
                 gl.tex_sub_image_2d(
                     g::TEXTURE_2D,
@@ -399,12 +603,37 @@ impl Gpu {
                     g::UNSIGNED_BYTE,
                     g::PixelUnpackData::Slice(Some(bytes)),
                 );
+                // Keep the driver's staging queue bounded during loading only.
+                #[cfg(windows)]
+                gl.finish();
             }
         }
         self.pool.insert(key.to_owned(), t);
         Ok(t)
     }
     pub fn action_page(&mut self, key: &str, w: i32, h: i32, bytes: &[u8]) -> R<Tex> {
+        if let Some(t) = self.pool.get(key).copied()
+            && (t.w, t.h) == (w, h)
+            && self
+                .gl
+                .supported_extensions()
+                .contains("GL_EXT_texture_compression_s3tc")
+        {
+            unsafe {
+                self.gl.bind_texture(g::TEXTURE_2D, Some(t.id));
+                self.gl.compressed_tex_sub_image_2d(
+                    g::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    0x83F3,
+                    g::CompressedPixelUnpackData::Slice(bytes),
+                );
+            }
+            return Ok(t);
+        }
         self.release_image(key);
         let gl = &self.gl;
         if !gl
@@ -425,6 +654,9 @@ impl Gpu {
             gl.bind_texture(g::TEXTURE_2D, Some(id));
             for k in [g::TEXTURE_MIN_FILTER, g::TEXTURE_MAG_FILTER] {
                 gl.tex_parameter_i32(g::TEXTURE_2D, k, g::LINEAR as _);
+            }
+            for k in [g::TEXTURE_WRAP_S, g::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(g::TEXTURE_2D, k, g::CLAMP_TO_EDGE as _);
             }
             gl.compressed_tex_image_2d(g::TEXTURE_2D, 0, 0x83F3, w, h, 0, bytes.len() as _, bytes);
             let tex = Tex {
@@ -486,7 +718,7 @@ impl Gpu {
                 img.height() as _,
                 Some(img.as_raw()),
                 repeat,
-                if key.contains("masks/") || key.ends_with(" mask") || key.starts_with("pattern/") {
+                if mask_key(key) {
                     Layout::Mask
                 } else {
                     Layout::Color
@@ -528,6 +760,99 @@ impl Gpu {
             self.gl.clear(g::COLOR_BUFFER_BIT)
         }
     }
+    #[cfg(windows)]
+    pub(super) fn attach(
+        &mut self,
+        hwnd: *mut std::ffi::c_void,
+        s: &crate::Settings,
+        exact: bool,
+    ) -> R<()> {
+        if std::env::var_os("CAERASCAPE_DCOMP").is_none() && self._surface.attach(hwnd, s) {
+            return Ok(());
+        }
+        if !exact {
+            return Err("Display requires desktop scaling".into());
+        }
+        self.presenter = Some(super::composition::Presenter::new(
+            &self.gl,
+            hwnd,
+            self.screen.w,
+            self.screen.h,
+            s.flip,
+        )?);
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(super) fn attached(&self) -> bool {
+        self.presenter.is_some() || self._surface.attached()
+    }
+    #[cfg(windows)]
+    pub(crate) fn release_preview(&mut self) {
+        if let Some(t) = self.pool.remove("manager-preview@800x450") {
+            unsafe {
+                if let Some(fb) = t.fb {
+                    self.gl.delete_framebuffer(fb);
+                }
+                self.gl.delete_texture(t.id);
+            }
+        }
+    }
+
+    // Read only the manager-sized preview. The desktop continues to receive
+    // the unscaled original frame even while the pointer is over the preview.
+    #[cfg(windows)]
+    pub(crate) fn thumbnail(&mut self) -> R<eframe::egui::ColorImage> {
+        let dst = self.target("manager-preview", 800, 450)?;
+        let mut rgba = vec![0u8; 800 * 450 * 4];
+        unsafe {
+            let gl = &self.gl;
+            gl.bind_framebuffer(g::READ_FRAMEBUFFER, self.screen.fb);
+            gl.bind_framebuffer(g::DRAW_FRAMEBUFFER, dst.fb);
+            gl.blit_framebuffer(
+                0,
+                0,
+                self.screen.w,
+                self.screen.h,
+                0,
+                450,
+                800,
+                0,
+                g::COLOR_BUFFER_BIT,
+                g::LINEAR,
+            );
+            gl.bind_framebuffer(g::FRAMEBUFFER, dst.fb);
+            gl.read_pixels(
+                0,
+                0,
+                800,
+                450,
+                g::RGBA,
+                g::UNSIGNED_BYTE,
+                g::PixelPackData::Slice(Some(&mut rgba)),
+            );
+            gl.bind_framebuffer(g::FRAMEBUFFER, self.screen.fb);
+        }
+        Ok(eframe::egui::ColorImage::from_rgba_unmultiplied(
+            [800, 450],
+            &rgba,
+        ))
+    }
+    #[cfg(windows)]
+    pub(super) fn present_gpu(&mut self) -> bool {
+        if self._surface.present(&self.gl, self.screen) {
+            return true;
+        }
+        if let Some(surface) = &self.presenter {
+            match surface.draw(&self.gl, self.screen) {
+                Ok(()) => return true,
+                Err(e) => {
+                    eprintln!("Desktop GPU presentation failed: {e}");
+                    self.presenter = None;
+                }
+            }
+        }
+        false
+    }
     pub fn read(&self, out: &mut image::RgbaImage, present: Present<'_>) -> R<()> {
         unsafe {
             let (w, h) = (self.screen.w, self.screen.h);
@@ -541,6 +866,9 @@ impl Gpu {
             let gl = &self.gl;
             gl.bind_framebuffer(g::FRAMEBUFFER, self.screen.fb);
             gl.bind_buffer(g::PIXEL_PACK_BUFFER, Some(self.pack));
+            if !self.allocated.replace(true) {
+                gl.buffer_data_size(g::PIXEL_PACK_BUFFER, w * h * 4, g::STREAM_READ);
+            }
             gl.read_pixels(
                 0,
                 0,
@@ -939,4 +1267,48 @@ fn streamed_reduction() {
         expected
     );
     assert!(reduce_rgba(&src.as_raw()[..src.len() - 1], 7, 11, 3, 4).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn sprite_cache_rejects_edits_and_driver_changes() {
+    let mut c = BlitCache {
+        path: PathBuf::new(),
+        key: 100,
+    };
+    let format = 42u32;
+    let body = &[3u8, 4, 5][..];
+    let check = BlitCache::hash((c.key, format, body));
+    let mut bytes = [format.to_le_bytes().as_slice(), &check.to_le_bytes(), body].concat();
+    assert_eq!(c.decode(&bytes).unwrap().buffer, body);
+    assert!(c.decode(&bytes[..3]).is_none());
+    c.key += 1;
+    assert!(c.decode(&bytes).is_none());
+    c.key -= 1;
+    bytes[12] ^= 1;
+    assert!(c.decode(&bytes).is_none());
+}
+
+#[test]
+#[ignore = "OpenGL 3.3"]
+fn png_strips_preserve_pixels() -> R<()> {
+    let mut gpu = Gpu::open()?;
+    let src = image::RgbaImage::from_fn(527, 517, |x, y| {
+        image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x + y) as u8])
+    });
+    let path = std::env::temp_dir().join(format!("caerascape-strips-{}.png", std::process::id()));
+    src.save(&path).map_err(err)?;
+    let strip = gpu.stream_png("stream", &path, true);
+    std::fs::remove_file(path).map_err(err)?;
+    let strip = strip?.ok_or("PNG was not streamed")?;
+    let original = gpu.image("original", &src, true)?;
+    let uv = QUAD.map(|[x, y, u, v]| [x, y, u * 1.5, v * 1.5]);
+    let mut out = image::RgbaImage::default();
+    gpu.paint(original, &uv, &[], [1.; 4], 0);
+    gpu.read(&mut out, None)?;
+    let mut other = image::RgbaImage::default();
+    gpu.paint(strip, &uv, &[], [1.; 4], 0);
+    gpu.read(&mut other, None)?;
+    assert!(other == out);
+    Ok(())
 }

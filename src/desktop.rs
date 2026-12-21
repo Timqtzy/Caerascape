@@ -14,6 +14,15 @@ pub struct Player {
     task: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 impl Player {
+    #[cfg(windows)]
+    pub fn proxy() -> Self {
+        Self {
+            feed: Default::default(),
+            frames: None,
+            stop: std::sync::mpsc::channel().0,
+            task: None,
+        }
+    }
     pub fn start(
         path: std::path::PathBuf,
         s: Settings,
@@ -58,8 +67,39 @@ impl Player {
             crate::preferences::CURRENT.set(options);
             #[cfg(windows)]
             let _timer = crate::policy::Timer::new(s.options.timer);
-            let mut runtime = if native {
-                match crate::bridge::Host::start(&path, &s, shared.clone()) {
+            // The playback device must drop before its Windows child HWND.
+            #[cfg(windows)]
+            let mut desktop = match Desktop::start(&path, &s, &display, native) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return Ok(());
+                }
+            };
+            #[cfg(windows)]
+            let hwnd = desktop.host.0;
+            #[cfg(windows)]
+            let surface = ((width, height) == (display.w, display.h)
+                && !s.flip
+                && !crate::controls::changed(&s)
+                && !s.options.vram_guard
+                && !s.options.aa
+                && !s.options.lighting()
+                && ["CAERASCAPE_GDI", "CAERASCAPE_DCOMP", "CAERASCAPE_GL"]
+                    .iter()
+                    .all(|k| std::env::var_os(k).is_none()))
+            .then_some(hwnd);
+            let start_host = || {
+                crate::bridge::Host::start(
+                    &path,
+                    &s,
+                    shared.clone(),
+                    #[cfg(windows)]
+                    surface,
+                )
+            };
+            let runtime = if native {
+                match start_host() {
                     Ok(host) => Some(host),
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -70,6 +110,7 @@ impl Player {
                 None
             };
             shared.lock().unwrap().native = runtime.is_some();
+            #[cfg(target_os = "linux")]
             let mut desktop = match Desktop::start(&path, &s, &display, native) {
                 Ok(d) => d,
                 Err(e) => {
@@ -77,6 +118,23 @@ impl Player {
                     return Ok(());
                 }
             };
+            #[allow(unused_mut)]
+            let mut runtime = runtime;
+            #[cfg(windows)]
+            let attach = |host: &mut crate::bridge::Host| {
+                if !crate::controls::changed(&s)
+                    && std::env::var_os("CAERASCAPE_GDI").is_none()
+                    && let Err(e) =
+                        host.renderer
+                            .attach(hwnd, &s, (width, height) == (display.w, display.h))
+                {
+                    eprintln!("Using desktop fallback: {e}");
+                }
+            };
+            #[cfg(windows)]
+            if let Some(host) = runtime.as_mut() {
+                attach(host);
+            }
             #[cfg(target_os = "linux")]
             let internal = desktop.stream.is_some();
             #[cfg(windows)]
@@ -192,7 +250,9 @@ impl Player {
                         if let Some(host) = runtime.as_mut() {
                             host.pause(false, now - t);
                         } else if native {
-                            runtime = Some(crate::bridge::Host::start(&path, &s, shared.clone())?);
+                            let mut host = start_host()?;
+                            attach(&mut host);
+                            runtime = Some(host);
                         }
                     }
                 }
@@ -207,8 +267,26 @@ impl Player {
                         if pending { None } else { Some(&draw) };
                     #[cfg(not(windows))]
                     let present = None;
-                    if host.tick(&display, &s, &mut buffer, present)? {
-                        if !buffer.is_empty() {
+                    let tick = host.tick(&display, &s, &mut buffer, present);
+                    #[cfg(windows)]
+                    if let Err(e) = &tick
+                        && host.renderer.sprites()
+                    {
+                        // The compositor or adapter can disappear on resume.
+                        eprintln!("Direct3D presentation stopped: {e}. Retrying with OpenGL.");
+                        drop(runtime.take());
+                        let mut fallback =
+                            crate::bridge::Host::start(&path, &s, shared.clone(), None)?;
+                        attach(&mut fallback);
+                        runtime = Some(fallback);
+                        continue;
+                    }
+                    if tick? {
+                        #[cfg(windows)]
+                        let painted_on_gpu = host.renderer.sprites();
+                        #[cfg(not(windows))]
+                        let painted_on_gpu = false;
+                        if !buffer.is_empty() && !painted_on_gpu {
                             desktop.update(Some(&buffer), &s)?;
                         }
                         counter.fetch_add(1, Ordering::Relaxed);
@@ -884,13 +962,10 @@ fn player_options() {
 #[test]
 #[ignore = "requires private collection and Explorer"]
 fn play_collection() {
-    let root = std::path::PathBuf::from("Caerascape-Native/Collection");
+    let root = crate::folders::fixtures().join("Collection");
     let mut n = 0;
-    for item in crate::workshop::scan(std::slice::from_ref(&root)) {
-        if !item.project.starts_with(&root) {
-            continue;
-        }
-        let p = item.media.unwrap();
+    for item in crate::folders::scan(&root).unwrap() {
+        let p = item.path;
         let clip = std::sync::Arc::new(crate::Clip::read(&p).unwrap());
         assert!(crate::bridge::is_project(&p));
         let mut player = Player::start(
@@ -912,9 +987,11 @@ fn play_collection() {
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
-        assert!(frames >= 3, "No live frames for {}", item.id);
-        player.check().unwrap_or_else(|e| panic!("{} {e}", item.id));
-        println!("Played {}", item.id);
+        assert!(frames >= 3, "No live frames for {}", item.title);
+        player
+            .check()
+            .unwrap_or_else(|e| panic!("{} {e}", item.title));
+        println!("Played {}", item.title);
         n += 1;
     }
     assert_eq!(n, 14);
@@ -976,5 +1053,48 @@ fn repair_covered_monitor_without_reordering_neighbor() {
         assert_eq!(GetWindow(icons, GW_HWNDNEXT), first.0);
         assert_eq!(GetWindow(first.0, GW_HWNDNEXT), second.0);
         assert_eq!(IsWindowVisible(first.0), 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "visible GPU color and orientation check"]
+fn visible_gpu_surface() -> Result<(), String> {
+    unsafe {
+        let mut d = crate::display::discover().remove(0);
+        let mut exposed = false;
+        'scan: for x in (20..d.w - 35).step_by(29) {
+            for y in (15..d.h - 45).step_by(31) {
+                let mut name = [0u16; 64];
+                let n = GetClassNameW(
+                    WindowFromPoint(POINT {
+                        x: d.x + x,
+                        y: d.y + y,
+                    }),
+                    name.as_mut_ptr(),
+                    64,
+                );
+                if matches!(
+                    String::from_utf16_lossy(&name[..n as usize]).as_str(),
+                    "SysListView32" | "SHELLDLL_DefView"
+                ) {
+                    d.x += x;
+                    d.y += y;
+                    exposed = true;
+                    break 'scan;
+                }
+            }
+        }
+        d.w = 32;
+        d.h = 32;
+        let host = Host::new(&d)?;
+        println!("Exposed desktop: {exposed}, raised: {}", host.1);
+        assert!(
+            exposed,
+            "Expose part of the desktop to test its composited pixels"
+        );
+        ShowWindow(host.0, SW_SHOWNOACTIVATE);
+        UpdateWindow(host.0);
+        crate::native::test_surface(host.0)
     }
 }

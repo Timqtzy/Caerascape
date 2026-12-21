@@ -385,7 +385,7 @@ mod output {
 #[test]
 #[ignore = "private soundtracks"]
 fn decode_tracks() {
-    for item in std::fs::read_dir("Caerascape-Native/Collection")
+    for item in std::fs::read_dir(crate::folders::fixtures().join("Collection"))
         .unwrap()
         .flatten()
     {

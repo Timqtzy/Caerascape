@@ -1,6 +1,10 @@
 mod atlas;
 mod audio;
+#[cfg(windows)]
+mod composition;
 mod context;
+#[cfg(windows)]
+mod sprites;
 
 pub(crate) fn software_renderer(renderer: &str) -> bool {
     let name = renderer.to_ascii_lowercase();
@@ -47,9 +51,9 @@ mod dance;
 mod script;
 #[cfg(windows)]
 #[test]
-#[ignore = "private workshop MP4"]
+#[ignore = "private local MP4"]
 fn loose_video() -> R<()> {
-    let file = Path::new("Caerascape-Native/Collection/3839711244/4K30FPS10S_fps60.mp4");
+    let file = &crate::folders::fixtures().join("Collection/3839711244/4K30FPS10S_fps60.mp4");
     let mut r = Renderer::open(file, true, 1.)?;
     assert!(matches!(r.engine, Engine::SystemVideo(_)));
     let mut out = image::RgbaImage::new(1, 1);
@@ -158,7 +162,7 @@ fn random(n: u32) -> f32 {
 fn shaders() {
     let mut failures = vec![];
     let mut total = 0;
-    for e in std::fs::read_dir("Caerascape-Native/Collection")
+    for e in std::fs::read_dir(crate::folders::fixtures().join("Collection"))
         .unwrap()
         .flatten()
     {
@@ -193,6 +197,8 @@ mod particles;
 use layers::{Scene, Transform, quad};
 enum Engine {
     #[cfg(windows)]
+    Sprites(Box<sprites::Stage>),
+    #[cfg(windows)]
     SystemVideo(mf::Reader),
     Video(movie::Movie, Option<Gpu>),
     Scene(Gpu, Scene),
@@ -210,7 +216,57 @@ pub struct Renderer {
     dir: PathBuf,
 }
 impl Renderer {
+    #[cfg(windows)]
+    pub(crate) fn desktop_gpu(&mut self) -> Option<&mut Gpu> {
+        match &mut self.engine {
+            Engine::Scene(g, _) | Engine::Shelf(g, _) | Engine::Web(g, _) if g.attached() => {
+                Some(g)
+            }
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    pub fn attach(
+        &mut self,
+        hwnd: *mut std::ffi::c_void,
+        s: &crate::Settings,
+        exact: bool,
+    ) -> R<()> {
+        match &mut self.engine {
+            Engine::Scene(g, _) | Engine::Shelf(g, _) | Engine::Web(g, _) => {
+                g.attach(hwnd, s, exact)
+            }
+            _ => Ok(()),
+        }
+    }
+    #[cfg(test)]
     pub fn open(path: &Path, mute: bool, speed: f32) -> R<Self> {
+        Self::open_for_display(
+            path,
+            mute,
+            speed,
+            #[cfg(windows)]
+            None,
+        )
+    }
+    #[cfg(windows)]
+    pub(crate) fn sprite_stage(&mut self) -> Option<&mut sprites::Stage> {
+        if let Engine::Sprites(stage) = &mut self.engine {
+            Some(stage)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    pub fn sprites(&self) -> bool {
+        matches!(self.engine, Engine::Sprites(_))
+    }
+    pub fn open_for_display(
+        path: &Path,
+        mute: bool,
+        speed: f32,
+        #[cfg(windows)] surface: Option<*mut std::ffi::c_void>,
+    ) -> R<Self> {
         let direct = crate::video(path);
         let package = crate::ext(path) == "pkg";
         let p = if package {
@@ -267,6 +323,15 @@ impl Renderer {
                 let model = spine::Model::open(&mut g, dir)?;
                 Engine::Web(g, model)
             }
+            #[cfg(windows)]
+            "scene"
+                if let Some(hwnd) = surface
+                    && dir.ends_with("3854448174")
+                    && !package
+                    && let Ok(stage) = sprites::Stage::open(dir, hwnd) =>
+            {
+                Engine::Sprites(Box::new(stage))
+            }
             "scene" => {
                 let mut g = Gpu::open()?;
                 let scene = if package {
@@ -280,7 +345,11 @@ impl Renderer {
         };
         let reactive = matches!(&engine, Engine::Shelf(..))
             || matches!(&engine,Engine::Scene(_,scene) if scene.reactive);
+        #[cfg(windows)]
+        let reactive = reactive || matches!(engine, Engine::Sprites(_));
         let music = match &engine {
+            #[cfg(windows)]
+            Engine::Sprites(stage) => stage.plan.music.clone(),
             #[cfg(windows)]
             Engine::SystemVideo(_) => Some((
                 if direct {
@@ -403,6 +472,13 @@ impl Renderer {
         }
         match &mut self.engine {
             #[cfg(windows)]
+            Engine::Sprites(stage) => {
+                stage.render(s, out, present.is_none())?;
+                if let Some((file, gain)) = stage.plan.dance.cue() {
+                    self.audio.play(file, gain);
+                }
+            }
+            #[cfg(windows)]
             Engine::SystemVideo(m) => return m.frame(time, out).map_err(err),
             Engine::Video(m, g) => {
                 if !m.frame(time, out)? {
@@ -453,7 +529,7 @@ impl Renderer {
 #[ignore = "private native playback"]
 fn frames() {
     let mut errors = vec![];
-    for e in std::fs::read_dir("Caerascape-Native/Collection")
+    for e in std::fs::read_dir(crate::folders::fixtures().join("Collection"))
         .unwrap()
         .flatten()
     {
@@ -514,7 +590,7 @@ fn frames() {
 #[ignore = "private collection, synthetic audio response"]
 fn reactive_frames() -> R<()> {
     for id in ["3362788632", "3608852543", "3614775101"] {
-        let path = PathBuf::from("Caerascape-Native/Collection")
+        let path = crate::folders::fixtures().join("Collection")
             .join(id)
             .join("project.json");
         let mut r = Renderer::open(&path, true, 1.)?;
@@ -546,51 +622,34 @@ fn reactive_frames() -> R<()> {
 #[test]
 #[ignore = "local Windows playback diagnostics"]
 fn resident_memory() -> R<()> {
-    fn log(stage: &str) {
-        use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
-        unsafe {
-            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-            let n = std::mem::size_of_val(&m) as u32;
-            GetProcessMemoryInfo(
-                GetCurrentProcess(),
-                (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-                n,
-            );
-            println!(
-                "{stage} working set {} MiB private {} MiB",
-                m.WorkingSetSize >> 20,
-                m.PrivateUsage >> 20
-            );
-        }
-    }
-    log("start");
+    sample("start");
     for id in ["3653641024", "3148465307", "3148465307", "3653641024"] {
         crate::preferences::CURRENT
             .with_borrow_mut(|o| o.win_decoder = std::env::var_os("CAERASCAPE_TEST_MF").is_some());
-        let path = PathBuf::from("Caerascape-Native/Collection")
+        let path = crate::folders::fixtures().join("Collection")
             .join(id)
             .join("project.json");
         let mut r = Renderer::open(&path, true, 1.)?;
-        log(id);
+        sample(id);
         let mut out = image::RgbaImage::new(0, 0);
         let start = std::time::Instant::now();
         for i in 0..90 {
             r.tick(i as f32 / 15., None, &mut out)?;
             if i == 0 || i == 89 {
-                log("frame");
+                sample("frame");
             }
         }
         println!("elapsed {:?}", start.elapsed());
         drop(r);
         drop(out);
-        log("drop");
+        sample("drop");
     }
     Ok(())
 }
 
 #[cfg(all(test, windows))]
 #[test]
-#[ignore = "one private Workshop project per process, GPU required"]
+#[ignore = "one private local project per process, GPU required"]
 fn playback_audit() -> R<()> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
@@ -624,7 +683,7 @@ fn playback_audit() -> R<()> {
             )
         }
     }
-    let path = Path::new("Caerascape-Native/Collection")
+    let path = crate::folders::fixtures().join("Collection")
         .join(&id)
         .join("project.json");
     let mut r = Renderer::open(&path, true, 1.)?;
@@ -706,9 +765,9 @@ fn playback_audit() -> R<()> {
 }
 
 #[test]
-#[ignore = "private Workshop comparisons at two playback times"]
+#[ignore = "private local comparisons at two playback times"]
 fn comparison_samples() -> R<()> {
-    for entry in std::fs::read_dir("Caerascape-Native/Collection").map_err(err)? {
+    for entry in std::fs::read_dir(crate::folders::fixtures().join("Collection")).map_err(err)? {
         let path = entry.map_err(err)?.path();
         let name = path.file_name().unwrap().to_string_lossy();
         let mut r = Renderer::open(&path.join("project.json"), true, 1.)?;
@@ -764,9 +823,9 @@ fn comparison_samples() -> R<()> {
 }
 
 #[test]
-#[ignore = "private Workshop source and GPU"]
+#[ignore = "private local source and GPU"]
 fn abyss_detail() -> R<()> {
-    let dir = Path::new("Caerascape-Native/Collection/3653641024");
+    let dir = &crate::folders::fixtures().join("Collection/3653641024");
     let mut g = Gpu::open()?;
     let mut scene = Scene::open(&mut g, dir)?;
     let mut out = image::RgbaImage::default();
@@ -815,7 +874,7 @@ fn two_displays() -> R<()> {
     let workers = ["3148465307", "2846548122"].map(|id| {
         std::thread::spawn(move || -> R<()> {
             let mut r = Renderer::open(
-                &Path::new("Caerascape-Native/Collection")
+                &crate::folders::fixtures().join("Collection")
                     .join(id)
                     .join("project.json"),
                 true,
@@ -889,5 +948,106 @@ fn packaged_coast_animation() -> R<()> {
     }
     println!("Significant changes (left, hair and clothing, sea): {changed:?}");
     assert!(changed[1] > 1000 && changed[2] > 100);
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_surface(hwnd: *mut std::ffi::c_void) -> R<()> {
+    use glow::HasContext;
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut r);
+    }
+    crate::preferences::CURRENT
+        .with_borrow_mut(|o| o.canvas = (r.right - r.left, r.bottom - r.top));
+    let mut g = Gpu::open()?;
+    g.attach(hwnd, &crate::Settings::default(), true)?;
+    println!("DirectComposition: {}", g.presenter.is_some());
+    for i in 0..2 {
+        let mut a = [0.15, 0.4, 0.8];
+        let mut b = [0.7, 0.2, 0.3];
+        if i == 1 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        g.clear(a);
+        unsafe {
+            let gl = &g.gl;
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(0, 0, g.screen.w, g.screen.h / 2);
+            gl.clear_color(b[0], b[1], b[2], 1.);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        assert!(g.present_gpu());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            let top = GetPixel(dc, r.left + 5, r.top + 5).to_le_bytes();
+            let bottom = GetPixel(dc, r.left + 5, r.bottom - 5).to_le_bytes();
+            ReleaseDC(std::ptr::null_mut(), dc);
+            println!("top {top:?}, bottom {bottom:?}");
+            for (color, expected) in [(top, a), (bottom, b)] {
+                for k in 0..3 {
+                    assert!((color[k] as f32 - 255. * expected[k]).abs() < 2.);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+fn sample(stage: &str) {
+    use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
+    unsafe {
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            size_of_val(&m) as _,
+        );
+        println!(
+            "{stage} resident {:.2} MB peak {:.2} MB private {:.2} MB",
+            m.WorkingSetSize as f64 / 1e6,
+            m.PeakWorkingSetSize as f64 / 1e6,
+            m.PrivateUsage as f64 / 1e6
+        );
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "local Windows scene memory profile, GPU required"]
+fn scene_residency() -> R<()> {
+    use glow::HasContext;
+    let dir = &crate::folders::fixtures().join("Collection/3854448174");
+    sample("start");
+    let mut g = Gpu::open()?;
+    sample("GPU");
+    let mut scene = Scene::open(&mut g, dir)?;
+    unsafe { g.gl.finish() };
+    sample("scene");
+    let mut s = State {
+        dt: 1. / 15.,
+        ..Default::default()
+    };
+    let frames = std::env::var("CAERASCAPE_PROFILE_FRAMES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(600);
+    for i in 0..frames {
+        s.time = i as f32 * s.dt;
+        s.down = i % 90 == 60;
+        s.spectrum = [[0.6; 128]; 2];
+        scene.draw(&mut g, &s)?;
+        unsafe { g.gl.finish() };
+        if i % (frames / 10).max(1) == 0 || i + 1 == frames {
+            sample(&format!("frame {i}"));
+        }
+    }
+    drop(scene);
+    sample("scene dropped");
+    drop(g);
+    sample("GPU dropped");
     Ok(())
 }
