@@ -254,7 +254,7 @@ impl Movie {
 #[ignore = "private AVC loop regression"]
 fn identical_loops() -> R<()> {
     use std::hash::{Hash, Hasher};
-    let dir = Path::new("Caerascape-Native/Collection/3148465307");
+    let dir = &crate::folders::fixtures().join("Collection/3148465307");
     let project = json(&dir.join("project.json"))?;
     let mut movie = Movie::open(&local(dir, string(&project["file"]))?)?;
     let mut frame = image::RgbaImage::new(0, 0);

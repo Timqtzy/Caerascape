@@ -1,5 +1,5 @@
-//! Shared TEX dependencies of prepared private Workshop projects.
-//! Files are read only from the portable folder. Never look up a Steam installation at playback.
+//! Shared TEX dependencies of prepared private local projects.
+//! Files are read only from the portable folder.
 use super::*;
 #[derive(Clone, Copy, Default)]
 pub struct Atlas {
@@ -103,7 +103,7 @@ pub fn load(g: &mut Gpu, dir: &Path, name: &str) -> R<Option<Tex>> {
 #[ignore = "private portable textures"]
 fn shared_sheets() -> R<()> {
     let mut count = 0;
-    for entry in std::fs::read_dir("Caerascape-Native/Shared").map_err(err)? {
+    for entry in std::fs::read_dir(crate::folders::fixtures().join("Shared")).map_err(err)? {
         let path = entry.map_err(err)?.path();
         if path.extension().is_none_or(|v| v != "tex") {
             continue;

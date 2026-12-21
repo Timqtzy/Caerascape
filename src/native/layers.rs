@@ -274,7 +274,7 @@ enum Layer {
     Text(Label),
 }
 pub struct Scene {
-    dance: Option<dance::Dance>,
+    pub(super) dance: Option<dance::Dance>,
     objects: Vec<V>,
     layers: Vec<(usize, Layer)>,
     scripts: Scripts,
@@ -318,7 +318,7 @@ impl Scene {
         Self::from_resources(g, path.parent().ok_or("No project folder")?, resources)
     }
 
-    fn from_resources(g: &mut Gpu, dir: &Path, mut d: V) -> R<Self> {
+    fn configure(dir: &Path, d: &mut V) -> R<V> {
         let mut project = json(&dir.join("project.json"))?;
         crate::preferences::CURRENT.with_borrow(|p| {
             if let Some(values) = p.props.as_object() {
@@ -382,6 +382,33 @@ impl Scene {
                 }
             }
         }
+        Ok(project)
+    }
+    fn dance_music(dir: &Path, d: &V, objs: &[V], props: &V) -> R<Option<(PathBuf, f32)>> {
+        if let Some(track) = props["music"]["value"].as_str().filter(|v| *v != "off") {
+            let script = objs
+                .iter()
+                .find(|o| o["image"] == "models/mode_anchor.json")
+                .map(|o| string(&o["angles"]["script"]))
+                .unwrap_or("");
+            if let Some((_, json)) = script.split_once("const MUSIC_FILES=")
+                && let Some(Ok(songs)) = serde_json::Deserializer::from_str(json)
+                    .into_iter::<V>()
+                    .next()
+                && let Some(file) = songs[track].as_str().and_then(|k| d[k].as_str())
+            {
+                return Ok(Some((
+                    local(dir, file)?,
+                    num(&props["musicvolume"], 100.) * 0.01,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    fn from_resources(g: &mut Gpu, dir: &Path, mut d: V) -> R<Self> {
+        let project = Self::configure(dir, &mut d)?;
+        let props = &project["general"]["properties"];
         let objs = arr(&d["scene.json"]["objects"]);
         let mut layers = vec![];
         let mut music = None;
@@ -524,22 +551,8 @@ impl Scene {
             ))
         }
         let dance = dance::Dance::open(dir, &d, objs)?;
-        if dance.is_some()
-            && let Some(track) = props["music"]["value"].as_str().filter(|v| *v != "off")
-        {
-            let script = objs
-                .iter()
-                .find(|o| o["image"] == "models/mode_anchor.json")
-                .map(|o| string(&o["angles"]["script"]))
-                .unwrap_or("");
-            if let Some((_, json)) = script.split_once("const MUSIC_FILES=")
-                && let Some(Ok(songs)) = serde_json::Deserializer::from_str(json)
-                    .into_iter::<V>()
-                    .next()
-                && let Some(file) = songs[track].as_str().and_then(|k| d[k].as_str())
-            {
-                music = Some((local(dir, file)?, num(&props["musicvolume"], 100.) * 0.01));
-            }
+        if dance.is_some() {
+            music = Self::dance_music(dir, &d, objs, props)?.or(music);
         }
         let reactive = dance.is_some()
             || layers.iter().any(|(index, layer)| {
@@ -549,17 +562,21 @@ impl Scene {
                     || string(&o["angles"]["script"]).contains("audioBuffer")
                     || matches!(layer,Layer::Image{passes,..} if passes.iter().any(fx::Pass::audio))
             });
+        // Move the bound object tree, including large embedded scripts.
+        let V::Array(objects) = d["scene.json"]["objects"].take() else {
+            return Err("Missing layers".into());
+        };
         Ok(Self {
             reactive,
             dance,
-            objects: objs.to_vec(),
+            objects,
             layers,
             scripts: Scripts {
                 fade: 1.,
                 audio: [0.1; 16],
                 ..Default::default()
             },
-            settings: d["scene.json"]["general"].clone(),
+            settings: d["scene.json"]["general"].take(),
             pan: Vec2::ZERO,
             music,
         })
@@ -626,20 +643,23 @@ impl Scene {
                     };
                     let [w, h, _] = vec3(&o["size"], 0.);
                     let [r, b, c] = vec3(&o["color"], 1.);
-                    let mut verts = if let Some(rig) = rig {
-                        rig.pose(s.time)?
+                    let mut mesh;
+                    let mut rect;
+                    let verts: &mut [Vertex] = if let Some(rig) = rig {
+                        mesh = rig.pose(s.time)?;
+                        &mut mesh
                     } else {
-                        QUAD.map(|[x, y, u, v]| [x * w / 2., -y * h / 2., u, v])
-                            .to_vec()
+                        rect = QUAD.map(|[x, y, u, v]| [x * w / 2., -y * h / 2., u, v]);
+                        &mut rect
                     };
                     let depth = vec3(&o["parallaxDepth"], 1.);
-                    for v in &mut verts {
+                    for v in verts.iter_mut() {
                         let p = tr.mat.transform_point2(Vec2::new(v[0], v[1]));
                         v[0] = p.x / 1920. - 1. + self.pan.x * depth[0];
                         v[1] = p.y / 1080. - 1. + self.pan.y * depth[1];
                     }
                     if o["image"] == "models/panels.json" {
-                        for v in &mut verts {
+                        for v in verts.iter_mut() {
                             v[2] -= s.time / 320.;
                             v[3] -= s.time / 320.;
                         }
@@ -687,7 +707,7 @@ impl Scene {
                         }
                         g.sprites(t, &bars[..used], 1);
                     } else if let Some(mode @ (3 | 6 | 11)) = o["colorBlendMode"].as_i64() {
-                        g.blend_layer(t, &verts, color, mode as f32)?;
+                        g.blend_layer(t, verts, color, mode as f32)?;
                     } else {
                         if !*full
                             && !*add
@@ -701,7 +721,7 @@ impl Scene {
                             l.layer(
                                 g,
                                 t,
-                                &verts,
+                                verts,
                                 rig.as_ref().map_or(&[], |m| m.indices.as_slice()),
                                 tr.alpha,
                                 z,
@@ -710,7 +730,7 @@ impl Scene {
                         }
                         g.paint(
                             t,
-                            if *full { &QUAD } else { &verts },
+                            if *full { &QUAD } else { verts },
                             rig.as_ref().map_or(&[], |m| m.indices.as_slice()),
                             color,
                             if *add { 2 } else { 1 },
@@ -763,9 +783,9 @@ fn nested_visibility() {
     assert!(visible(arr(&enabled), &enabled[2]));
 }
 #[test]
-#[ignore = "private Workshop scene"]
+#[ignore = "private local scene"]
 fn weather_switches() -> R<()> {
-    let dir = Path::new("Caerascape-Native/Collection/3653641024");
+    let dir = &crate::folders::fixtures().join("Collection/3653641024");
     for (rain, drops) in [(false, false), (true, false), (false, true)] {
         crate::preferences::CURRENT.with_borrow_mut(|p| {
             p.props = if !rain && !drops {
@@ -794,4 +814,91 @@ fn weather_switches() -> R<()> {
     }
     crate::preferences::CURRENT.with_borrow_mut(|p| p.props = V::Null);
     Ok(())
+}
+
+// The compact backend only accepts flat, static geometry with an optional
+// scrolling UV, followed by the existing interactive animation director.
+#[cfg(windows)]
+impl Scene {
+    pub(super) fn sprite_plan(dir: &Path) -> R<sprites::Plan> {
+        let mut d = json(&dir.join("resources.json"))?;
+        let project = Self::configure(dir, &mut d)?;
+        let objs = arr(&d["scene.json"]["objects"]);
+        let general = &d["scene.json"]["general"];
+        if general["cameraparallax"] == true
+            || num(&general["orthogonalprojection"]["width"], 3840.) != 1920.
+        {
+            return Err("Requires scene transforms".into());
+        }
+        let mut layers = Vec::new();
+        for o in objs.iter().filter(|o| visible(objs, o)) {
+            let model = string(&o["image"]);
+            let scrolling = model == "models/panels.json";
+            let anchor = model == "models/mode_anchor.json";
+            if (!scrolling && !anchor && model != "models/shade.json")
+                || !arr(&o["effects"]).is_empty()
+                || !o["colorBlendMode"].is_null()
+                || !o["parent"].is_null()
+                || !o["sound"].is_null()
+                || !o["particle"].is_null()
+                || !o["text"].is_null()
+                || !d[model]["puppet"].is_null()
+                || o["alpha"].is_object()
+                || o["origin"].is_object()
+                || o["scale"].is_object()
+                || (!anchor && o["angles"].is_object())
+            {
+                return Err("Requires scene passes".into());
+            }
+            let mat = &d[string(&d[model]["material"])]["passes"][0];
+            let name = mat["textures"][0]
+                .as_str()
+                .ok_or("Missing sprite texture")?;
+            let asset = &d[format!("materials/{name}.tex")];
+            let path = local(dir, string(&asset["url"]))?;
+            let (w, h) = image::image_dimensions(&path).map_err(err)?;
+            if anchor {
+                if (w, h) != (4, 4)
+                    || image::open(&path)
+                        .map_err(err)?
+                        .into_rgba8()
+                        .pixels()
+                        .any(|p| p[3] != 0)
+                {
+                    return Err("Visible director layer".into());
+                }
+                continue;
+            }
+            if name != if scrolling { "panels" } else { "shade" }
+                || (w, h) != fx::texture_size(w, h)
+            {
+                return Err("Requires nonstandard textures".into());
+            }
+            let tr = Scripts::default().transform(objs, o, &State::default(), 0);
+            let mat = Affine2::from_scale(Vec2::splat(2.)) * tr.mat;
+            let [lw, lh, _] = vec3(&o["size"], 0.);
+            let vertices = QUAD.map(|[x, y, u, v]| {
+                let p = mat.transform_point2(Vec2::new(x * lw / 2., -y * lh / 2.));
+                [p.x / 1920. - 1., p.y / 1080. - 1., u, v]
+            });
+            let gain = num(&o["brightness"], 1.);
+            let [r, g, b] = vec3(&o["color"], 1.);
+            layers.push(sprites::Layer {
+                path,
+                w,
+                h,
+                vertices,
+                tint: [r * gain, g * gain, b * gain, tr.alpha],
+                scrolling,
+            });
+        }
+        let dance = dance::Dance::open(dir, &d, objs)?.ok_or("No sprite director")?;
+        let music = Self::dance_music(dir, &d, objs, &project["general"]["properties"])?;
+        Ok(sprites::Plan {
+            layers,
+            dance,
+            music,
+            clear: vec3(&general["clearcolor"], 0.),
+        })
+    }
 }

@@ -144,6 +144,13 @@ impl Gpu {
                 None,
             );
         }
+        #[cfg(windows)]
+        if self.present_gpu() && present.is_some() {
+            if !out.is_empty() {
+                *out = image::RgbaImage::default();
+            }
+            return Ok(());
+        }
         self.read(out, present)
     }
     pub fn video_light(&mut self, out: &mut image::RgbaImage) -> R<()> {
@@ -158,10 +165,10 @@ impl Gpu {
     }
 }
 #[test]
-#[ignore = "private Workshop lighting"]
+#[ignore = "private local lighting"]
 fn collection_lighting() -> R<()> {
     let mut n = 0;
-    for item in std::fs::read_dir("Caerascape-Native/Collection")
+    for item in std::fs::read_dir(crate::folders::fixtures().join("Collection"))
         .map_err(err)?
         .flatten()
     {

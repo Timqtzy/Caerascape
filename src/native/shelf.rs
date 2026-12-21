@@ -166,15 +166,14 @@ impl Shelf {
         self.down = s.down;
         g.clear([0.; 3]);
         let ages: [f32; 3] = if let Some(rhythm) = &self.rhythm {
-            let bins: Vec<f32> = (0..64)
-                .map(|i| (s.spectrum[0][i] + s.spectrum[1][i]) * 0.5)
-                .collect();
-            rhythm.tick(serde_json::json!([
-                s.time * 1000.,
-                s.dt.min(0.12) * 1000.,
-                bins,
-                self.sprites.each_ref().map(|a| a.index)
-            ]))?
+            let bins: [f64; 64] =
+                std::array::from_fn(|i| ((s.spectrum[0][i] + s.spectrum[1][i]) * 0.5) as f64);
+            rhythm.tick((
+                (s.time * 1000.) as f64,
+                (s.dt.min(0.12) * 1000.) as f64,
+                &bins[..],
+                self.sprites.each_ref().map(|a| a.index),
+            ))?
         } else {
             [s.time; 3]
         };
@@ -229,10 +228,10 @@ impl Shelf {
 }
 
 #[test]
-#[ignore = "private Workshop interaction test"]
+#[ignore = "private local interaction test"]
 fn new_sticker_controls() -> R<()> {
     let mut g = Gpu::open()?;
-    let dir = Path::new("Caerascape-Native/Collection/3855712186");
+    let dir = &crate::folders::fixtures().join("Collection/3855712186");
     let mut stage = Shelf::open(&mut g, dir)?;
     let mut s = State::default();
     for (x, y, down) in [(0.5, 0.55, true), (0.6, 0.6, true), (0.6, 0.6, false)] {
