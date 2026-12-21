@@ -50,9 +50,19 @@ fn pointer_map(x: i32, y: i32, down: bool, d: &Display, s: &Settings) -> Option<
     ))
 }
 impl Host {
-    pub fn start(path: &Path, s: &Settings, feed: Shared) -> Result<Self, String> {
-        let renderer =
-            crate::native::Renderer::open(path, s.mute || !s.options.audio || cfg!(test), s.speed)?;
+    pub fn start(
+        path: &Path,
+        s: &Settings,
+        feed: Shared,
+        #[cfg(windows)] surface: Option<*mut std::ffi::c_void>,
+    ) -> Result<Self, String> {
+        let renderer = crate::native::Renderer::open_for_display(
+            path,
+            s.mute || !s.options.audio || cfg!(test),
+            s.speed,
+            #[cfg(windows)]
+            surface,
+        )?;
         Ok(Self {
             renderer,
             feed,
@@ -154,7 +164,19 @@ impl Host {
                 .unwrap()
                 .preview_until
                 .is_some_and(|t| Instant::now() < t);
-        let direct = if preview || crate::controls::changed(s) {
+        #[cfg(windows)]
+        let gpu_preview = if let Some(stage) = self.renderer.sprite_stage() {
+            stage.request_preview(
+                preview,
+                self.last_thumb.elapsed().as_millis() > 95 && present.is_some(),
+            );
+            true
+        } else {
+            self.renderer.desktop_gpu().is_some()
+        };
+        #[cfg(not(windows))]
+        let gpu_preview = false;
+        let direct = if (preview && !gpu_preview) || crate::controls::changed(s) {
             None
         } else {
             present
@@ -168,6 +190,24 @@ impl Host {
             return Ok(false);
         }
         if out.is_empty() {
+            #[cfg(windows)]
+            if preview
+                && self.last_thumb.elapsed().as_millis() > 95
+                && let Some(thumbnail) = if let Some(stage) = self.renderer.sprite_stage() {
+                    stage.thumbnail.take()
+                } else {
+                    self.renderer.desktop_gpu().and_then(|g| g.thumbnail().ok())
+                }
+            {
+                let mut feed = self.feed.lock().unwrap();
+                feed.latest = Some(thumbnail);
+                feed.ready = true;
+                self.last_thumb = Instant::now();
+            }
+            #[cfg(windows)]
+            if !preview && let Some(g) = self.renderer.desktop_gpu() {
+                g.release_preview();
+            }
             return Ok(true);
         }
         #[cfg(target_os = "linux")]

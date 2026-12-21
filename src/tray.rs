@@ -1,5 +1,5 @@
-//! A hidden top-level window on eframe's message thread receives Explorer callbacks.
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+//! A hidden top-level window on the playback thread receives Explorer callbacks.
+
 use std::{
     cell::Cell,
     os::windows::ffi::OsStrExt,
@@ -17,13 +17,13 @@ use windows_sys::{
 const CLASS: *const u16 = w!("Caerascape.Tray.1");
 const EVENT: u32 = WM_APP + 41;
 const SHOW: u32 = WM_APP + 42;
-const HIDE: u32 = WM_APP + 43;
+
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE: *const u16 = w!("Caerascape");
 thread_local! {
-    static MAIN:Cell<HWND>=const{Cell::new(null_mut())};
+
     static ICON:Cell<HICON>=const{Cell::new(null_mut())};
-    static HIDDEN:Cell<bool>=const{Cell::new(false)};
+    static SHOW_REQUESTED:Cell<bool>=const{Cell::new(false)};
     static EXIT:Cell<bool>=const{Cell::new(false)};
     static REBUILD:Cell<bool>=const{Cell::new(false)};
     static REFRESH:Cell<bool>=const{Cell::new(false)};
@@ -108,16 +108,11 @@ fn notify(hwnd: HWND, op: u32) -> bool {
     unsafe { Shell_NotifyIconW(op, &info) != 0 }
 }
 fn show() {
+    SHOW_REQUESTED.set(true);
+}
+pub fn wake() {
     unsafe {
-        let root = MAIN.get();
-        HIDDEN.set(false);
-        if !root.is_null() {
-            ShowWindow(root, SW_RESTORE);
-            if IsWindowVisible(root) == 0 {
-                ShowWindow(root, SW_SHOW);
-            }
-            SetForegroundWindow(root);
-        }
+        PostMessageW(FindWindowW(CLASS, null()), WM_NULL, 0, 0);
     }
 }
 fn menu(hwnd: HWND) {
@@ -157,20 +152,7 @@ fn command_selected(hwnd: HWND, id: usize) {
                     MessageBoxW(hwnd, text.as_ptr(), w!("Caerascape"), MB_ICONERROR);
                 }
             }
-            3 => {
-                EXIT.set(true);
-                // Winit processes CloseRequested on the next frame. Hidden
-                // windows can have redraws suspended indefinitely on Windows.
-                let root = MAIN.get();
-                if root.is_null() {
-                    return;
-                }
-                HIDDEN.set(false);
-                if IsWindowVisible(root) == 0 || IsIconic(root) != 0 {
-                    ShowWindow(root, SW_SHOWNOACTIVATE);
-                }
-                PostMessageW(root, WM_CLOSE, 0, 0);
-            }
+            3 => EXIT.set(true),
             _ => {}
         }
     }
@@ -179,9 +161,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         SHOW => show(),
         WM_COMMAND if lp == 0 => command_selected(hwnd, wp & 0xffff),
-        HIDE if HIDDEN.get() => unsafe {
-            ShowWindow(MAIN.get(), SW_HIDE);
-        },
+
         EVENT if wp == 1 => match lp as u32 {
             WM_LBUTTONUP => show(),
             WM_RBUTTONUP => menu(hwnd),
@@ -234,44 +214,13 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     0
 }
-// Keep native tray show/hide transitions together. Winit caches its own
-// visibility flag, which does not reflect a ShowWindow call from Explorer.
-unsafe extern "system" fn manager(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _: usize,
-    _: usize,
-) -> LRESULT {
-    unsafe {
-        if msg == WM_CLOSE && !EXIT.get() {
-            HIDDEN.set(true);
-            ShowWindow(hwnd, SW_HIDE);
-            return 0;
-        }
-        if msg == WM_WINDOWPOSCHANGED && HIDDEN.get() && IsWindowVisible(hwnd) != 0 {
-            PostMessageW(FindWindowW(CLASS, null()), HIDE, 0, 0);
-        }
-        if msg == WM_WINDOWPOSCHANGING && lp != 0 && HIDDEN.get() {
-            let pos = &mut *(lp as *mut WINDOWPOS);
-            if pos.flags & SWP_SHOWWINDOW != 0 {
-                pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW | SWP_NOACTIVATE;
-            }
-        }
-        DefSubclassProc(hwnd, msg, wp, lp)
-    }
-}
-pub fn hidden() -> bool {
-    HIDDEN.get() && !EXIT.get()
-}
 pub static RESUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub struct Tray(HWND, windows_sys::Win32::System::Power::HPOWERNOTIFY);
 impl Tray {
     pub fn new() -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            HIDDEN.set(true);
+            SHOW_REQUESTED.set(false);
             CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
             let class = WNDCLASSW {
                 lpfnWndProc: Some(callback),
@@ -333,14 +282,6 @@ impl Tray {
             Some(tray)
         }
     }
-    pub fn attach(&self, cc: &eframe::CreationContext<'_>) -> bool {
-        let Some(RawWindowHandle::Win32(win)) = cc.window_handle().ok().map(|h| h.as_raw()) else {
-            return false;
-        };
-        MAIN.set(win.hwnd.get() as HWND);
-        HIDDEN.set(false);
-        unsafe { SetWindowSubclass(MAIN.get(), Some(manager), 1, 0) != 0 }
-    }
     pub fn wait(&self) -> bool {
         unsafe {
             MsgWaitForMultipleObjectsEx(0, null(), 350, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -354,7 +295,7 @@ impl Tray {
                 DispatchMessageW(&msg);
             }
         }
-        HIDDEN.get() && !EXIT.get()
+        !SHOW_REQUESTED.replace(false) && !EXIT.get()
     }
     pub fn quitting(&self) -> bool {
         EXIT.get()
@@ -381,12 +322,9 @@ impl Drop for Tray {
             if self.1 != 0 {
                 windows_sys::Win32::System::Power::UnregisterPowerSettingNotification(self.1);
             }
-            if !MAIN.get().is_null() {
-                RemoveWindowSubclass(MAIN.get(), Some(manager), 1);
-            }
+
             DestroyWindow(self.0);
             DestroyIcon(ICON.replace(null_mut()));
         }
-        MAIN.set(null_mut());
     }
 }
