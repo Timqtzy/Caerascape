@@ -6,6 +6,7 @@ pub struct Options {
     pub props: serde_json::Value,
     #[serde(skip)]
     pub canvas: (i32, i32),
+    pub storage_optimizer: bool,
     pub win_decoder: bool,
     pub vram_guard: bool,
     pub pause_covered: bool,
@@ -66,6 +67,7 @@ impl Default for Options {
         Self {
             props: Default::default(),
             canvas: (1920, 1080),
+            storage_optimizer: false,
             win_decoder: false,
             vram_guard: false,
             pause_covered: false,
@@ -286,6 +288,15 @@ impl Options {
 impl Dialog {
     fn general(&mut self, ui: &mut Ui, monitors: &[display::Display]) {
         let p = &mut self.prefs;
+        #[cfg(target_os = "linux")]
+        {
+            heading(ui, "Storage");
+            ui.checkbox(
+                &mut p.storage_optimizer,
+                "Enable lossless Workshop storage optimizer",
+            );
+            ui.small("Adds Optimize storage to Workshop scenes on Btrfs. Compression preserves quality and file size shown in Steam. Snapshots and shared copies can increase disk usage.");
+        }
         heading(ui, "Automatic startup");
         #[cfg(target_os = "linux")]
         {
@@ -601,6 +612,12 @@ impl App {
         if self.lib.options == d.prefs {
             return;
         }
+        // Storage controls only affect the manager. Leave running players alone.
+        self.lib.options.storage_optimizer = d.prefs.storage_optimizer;
+        if self.lib.options == d.prefs {
+            self.persist();
+            return;
+        }
         self.lib.options = d.prefs;
         self.persist();
         self.appearance(ctx);
@@ -636,6 +653,8 @@ impl App {
 fn quality_and_settings_round_trip() {
     let mut lib: Library = serde_json::from_str("{}").unwrap();
     assert_eq!(lib.options.fps, 15);
+    assert!(!lib.options.storage_optimizer);
+    lib.options.storage_optimizer = true;
     assert_eq!(lib.options.rules, [0, 1, 1, 3, 0]);
     lib.options.preset(3);
     lib.options.apps.push(("game.exe".into(), 1));

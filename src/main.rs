@@ -12,6 +12,8 @@ mod preferences;
 mod scene;
 #[cfg(target_os = "linux")]
 mod startup;
+#[cfg(target_os = "linux")]
+mod storage;
 use desktop::Player;
 use eframe::egui::*;
 use media::*;
@@ -169,6 +171,8 @@ struct App {
     background: bool,
     #[cfg(windows)]
     shell: personalize::Shell,
+    #[cfg(target_os = "linux")]
+    optimizer: Option<std::sync::mpsc::Receiver<String>>,
     dialog: Option<preferences::Dialog>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
@@ -339,6 +343,8 @@ impl App {
             rebuild_hosts: false,
             #[cfg(windows)]
             shell: Default::default(),
+            #[cfg(target_os = "linux")]
+            optimizer: None,
             dialog: None,
             config,
             lib,
@@ -1098,6 +1104,16 @@ impl App {
             };
             ui.colored_label(DIM, label);
             #[cfg(target_os = "linux")]
+            if self.lib.options.storage_optimizer && ext(&path) == "pkg" {
+                if self.optimizer.is_some() {
+                    ui.horizontal(|ui| {ui.spinner(); ui.label("Optimizing storage…");});
+                } else if ui.button("Optimize storage")
+                    .on_hover_text("Compress this package with Btrfs Zstd. Shared extents may take more space after compression.")
+                    .clicked() {
+                    self.optimizer = Some(storage::start(path.clone(), item.title.clone(), ui.ctx().clone()));
+                }
+            }
+            #[cfg(target_os = "linux")]
             self.gnome_actions(ui, &path);
             self.wallpaper_controls(ui, &path);
             if primary(ui, "Apply to display") {
@@ -1456,6 +1472,18 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.maintain(ctx);
+        #[cfg(target_os = "linux")]
+        if let Some(job) = &self.optimizer {
+            use std::sync::mpsc::TryRecvError;
+            match job.try_recv() {
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(250)),
+                result => {
+                    self.optimizer = None;
+                    self.message =
+                        result.unwrap_or_else(|_| "Storage optimization interrupted.".into());
+                }
+            }
+        }
         #[cfg(windows)]
         {
             let previous = self.background;
