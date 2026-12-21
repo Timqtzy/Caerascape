@@ -1,0 +1,7 @@
+{
+  "uuid": "caerascape@timqtzy",
+  "name": "Caerascape Desktop",
+  "description": "Show Caerascape frames behind desktop windows while the player is running.",
+  "shell-version": ["51"],
+  "version": 3
+}

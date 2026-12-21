@@ -134,7 +134,9 @@ impl Dialog {
     pub fn new(prefs: Options) -> Self {
         #[cfg(windows)]
         let start = tray::enabled();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let start = startup::enabled();
+        #[cfg(not(any(windows, target_os = "linux")))]
         let start = false;
         Self {
             prefs,
@@ -285,7 +287,13 @@ impl Dialog {
     fn general(&mut self, ui: &mut Ui, monitors: &[display::Display]) {
         let p = &mut self.prefs;
         heading(ui, "Automatic startup");
-        ui.add_enabled_ui(cfg!(windows), |ui| {
+        #[cfg(target_os = "linux")]
+        {
+            check(ui, "Start at sign-in", &mut self.start);
+            ui.small("Restore saved wallpapers without opening the manager. Closing the window keeps playback running. Use Stop to clear a wallpaper.");
+        }
+        #[cfg(windows)]
+        ui.add_enabled_ui(true, |ui| {
             check(ui, "Start with Windows", &mut self.start);
             check(ui, "Retry failed wallpaper startup", &mut p.recover);
             check(ui, "Safe start after hibernation", &mut p.pause_resume);
@@ -577,6 +585,14 @@ impl App {
         #[cfg(windows)]
         if d.start != tray::enabled()
             && let Err(e) = tray::set_enabled(d.start)
+        {
+            d.err = e.to_string();
+            self.dialog = Some(d);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if d.start != startup::enabled()
+            && let Err(e) = startup::set_enabled(d.start)
         {
             d.err = e.to_string();
             self.dialog = Some(d);

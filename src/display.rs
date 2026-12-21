@@ -123,6 +123,10 @@ fn parse_x(line: &str) -> Option<Display> {
 #[cfg(target_os = "linux")]
 fn enumerate() -> Vec<Display> {
     use std::process::Command;
+    // The GNOME extension mirrors a single stream across all monitors.
+    if crate::gnome::session() {
+        return vec![];
+    }
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let mut displays = vec![];
         for (cmd, args) in [
