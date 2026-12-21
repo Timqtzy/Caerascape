@@ -148,7 +148,7 @@ impl Dialog {
         }
     }
 }
-fn heading(ui: &mut Ui, label: &str) {
+pub(super) fn heading(ui: &mut Ui, label: &str) {
     ui.add_space(6.);
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).strong().color(MINT).size(16.));

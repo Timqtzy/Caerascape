@@ -4,6 +4,7 @@ mod controls;
 mod desktop;
 mod media;
 mod native;
+mod performance;
 #[cfg(windows)]
 mod personalize;
 #[cfg(windows)]
