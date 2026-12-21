@@ -20,7 +20,23 @@ impl Player {
         let feed = crate::bridge::Shared::default();
         let shared = feed.clone();
         let task = std::thread::spawn(move || {
-            let native = crate::bridge::is_project(&path) || (cfg!(windows) && crate::video(&path));
+            let coast = crate::ext(&path) == "pkg"
+                && s.options.post
+                && crate::scene::Package::open(&path).is_ok_and(|p| p.has_coast());
+            let native =
+                coast || crate::bridge::is_project(&path) || (cfg!(windows) && crate::video(&path));
+            let fallback = if !native && crate::ext(&path) == "pkg" && clip.live.is_none() {
+                match crate::media::Live::load(&path) {
+                    Ok(scene) => Some(scene),
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+            let streaming = fallback.as_ref().or(clip.live.as_ref()).filter(|_| !native);
             let mut options = s.options.clone();
             if let Some(id) = path
                 .parent()
@@ -46,7 +62,8 @@ impl Player {
             } else {
                 None
             };
-            let mut desktop = match Desktop::start(&path, &s, &display) {
+            shared.lock().unwrap().native = runtime.is_some();
+            let mut desktop = match Desktop::start(&path, &s, &display, native) {
                 Ok(d) => d,
                 Err(e) => {
                     let _ = ready.send(Err(e));
@@ -69,7 +86,7 @@ impl Player {
             #[cfg(windows)]
             let mut paused = None;
             let mut filtered = image::RgbaImage::new(0, 0);
-            let mut buffer = if clip.live.is_some() {
+            let mut buffer = if streaming.is_some() {
                 crate::scene::blank()
             } else {
                 image::RgbaImage::new(0, 0)
@@ -157,8 +174,6 @@ impl Player {
                     }
                 }
                 let i = clip.index_at(started.elapsed(), s.speed);
-                let streaming =
-                    clip.live.is_some() && (cfg!(windows) || crate::ext(&path) == "pkg");
                 let before = std::time::Instant::now();
                 if let Some(host) = runtime.as_mut() {
                     #[cfg(windows)]
@@ -175,9 +190,9 @@ impl Player {
                         }
                         last = Some(i);
                     }
-                } else if streaming {
+                } else if let Some(scene) = streaming {
                     let time = started.elapsed().as_secs_f32() * s.speed;
-                    clip.live.as_ref().unwrap().render(time, &mut buffer)?;
+                    scene.render(time, &mut buffer)?;
                     crate::controls::filter(&mut buffer, &s);
                     desktop.update(Some(&buffer), &s)?;
                     last = Some(i);
@@ -194,7 +209,7 @@ impl Player {
                 }
                 #[cfg(windows)]
                 if pending && last.is_some() {
-                    let frame = if runtime.is_some() || streaming {
+                    let frame = if runtime.is_some() || streaming.is_some() {
                         Some(&buffer)
                     } else if crate::controls::changed(&s) {
                         Some(&filtered)
@@ -206,7 +221,7 @@ impl Player {
                         pending = false;
                     }
                 }
-                let delay = if runtime.is_some() || streaming || clip.animated() {
+                let delay = if runtime.is_some() || streaming.is_some() || clip.animated() {
                     (1000_u64 / s.options.fps.clamp(1, 120) as u64)
                         .saturating_sub(before.elapsed().as_millis() as u64)
                 } else if cfg!(windows) {
@@ -256,10 +271,15 @@ pub struct Desktop {
     host: Host,
 }
 impl Desktop {
-    pub fn start(path: &Path, s: &Settings, display: &Display) -> Result<Self, String> {
+    pub fn start(
+        path: &Path,
+        s: &Settings,
+        display: &Display,
+        native: bool,
+    ) -> Result<Self, String> {
         #[cfg(windows)]
         {
-            let _ = (path, s);
+            let _ = (path, s, native);
             let host = Host::new(display)?;
             Ok(Self { child: None, host })
         }
@@ -270,7 +290,7 @@ impl Desktop {
             let mut opts = options(s);
             if raw {
                 opts.retain(|o| !o.starts_with("speed=") && !o.starts_with("loop-file="));
-                let (w, h) = if crate::bridge::is_project(path) {
+                let (w, h) = if native {
                     display.scene_size(s.cover)
                 } else {
                     (1600, 900)

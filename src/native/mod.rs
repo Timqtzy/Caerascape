@@ -1,6 +1,48 @@
 mod atlas;
 mod audio;
 mod context;
+
+pub(crate) fn software_renderer(renderer: &str) -> bool {
+    let name = renderer.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "software rasterizer",
+        "swiftshader",
+    ]
+    .iter()
+    .any(|driver| name.contains(driver))
+}
+
+#[test]
+fn recognizes_cpu_renderers() {
+    assert!(software_renderer(
+        "OpenGL 4.6 · llvmpipe (LLVM 23.1.5, 256 bits)"
+    ));
+    assert!(software_renderer("Mesa Softpipe"));
+    assert!(!software_renderer("NVIDIA GeForce RTX 3050/PCIe/SSE2"));
+    assert!(!software_renderer("Mesa Intel(R) UHD Graphics"));
+}
+
+pub(crate) fn check_graphics() -> Result<String, String> {
+    use glow::HasContext;
+    let (_surface, gl) = context::Surface::open()?;
+    let version = gl.version();
+    if (version.major, version.minor) < (3, 3) {
+        return Err(format!(
+            "OpenGL {}.{} detected",
+            version.major, version.minor
+        ));
+    }
+    Ok(format!(
+        "OpenGL {}.{} · {}",
+        version.major,
+        version.minor,
+        unsafe { gl.get_parameter_string(glow::RENDERER) }
+    ))
+}
+
 mod dance;
 mod script;
 #[cfg(windows)]
@@ -170,7 +212,10 @@ pub struct Renderer {
 impl Renderer {
     pub fn open(path: &Path, mute: bool, speed: f32) -> R<Self> {
         let direct = crate::video(path);
-        let p = if direct {
+        let package = crate::ext(path) == "pkg";
+        let p = if package {
+            serde_json::json!({"type":"scene"})
+        } else if direct {
             serde_json::json!({"type":"video","file":path.file_name().and_then(|s|s.to_str()).unwrap_or_default()})
         } else {
             json(path)?
@@ -224,7 +269,11 @@ impl Renderer {
             }
             "scene" => {
                 let mut g = Gpu::open()?;
-                let scene = Scene::open(&mut g, dir)?;
+                let scene = if package {
+                    Scene::open_coast(&mut g, path)?
+                } else {
+                    Scene::open(&mut g, dir)?
+                };
                 Engine::Scene(g, scene)
             }
             _ => return Err("Unsupported live project".into()),
@@ -800,5 +849,45 @@ fn two_displays() -> R<()> {
     for worker in workers {
         worker.join().unwrap()?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires OpenGL and CAERASCAPE_TEST_PKG pointing to a Shiokaze package"]
+fn packaged_coast_animation() -> R<()> {
+    let path = PathBuf::from(std::env::var_os("CAERASCAPE_TEST_PKG").unwrap());
+    crate::preferences::CURRENT.with_borrow_mut(|p| {
+        p.canvas = (1920, 1080);
+        p.texture = std::env::var("CAERASCAPE_TEST_TEXTURE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        p.post = true;
+    });
+    let _clip = crate::Clip::read(&path)?;
+    let mut render = Renderer::open(&path, true, 1.)?;
+    let mut a = image::RgbaImage::default();
+    let mut b = image::RgbaImage::default();
+    render.tick(0., None, &mut a)?;
+    render.tick(1., None, &mut b)?;
+    assert_eq!(a.dimensions(), (1920, 1080));
+    let mut changed = [0usize; 3];
+    for (x, y, p) in a.enumerate_pixels() {
+        if p.0[..3]
+            .iter()
+            .zip(b.get_pixel(x, y).0)
+            .any(|(v, w)| v.abs_diff(w) > 8)
+        {
+            changed[if x < 960 {
+                0
+            } else if x < 1452 {
+                1
+            } else {
+                2
+            }] += 1;
+        }
+    }
+    println!("Significant changes (left, hair and clothing, sea): {changed:?}");
+    assert!(changed[1] > 1000 && changed[2] > 100);
     Ok(())
 }

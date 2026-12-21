@@ -57,9 +57,14 @@ impl App {
         let key = self.key();
         let s = &mut self.lib.displays.get_mut(&key).unwrap().settings;
         let old = s.clone();
-        if bridge::is_project(path) {
+        if bridge::is_project(path) || ext(path) == "pkg" {
             let meta = self.property_cache.entry(path.clone()).or_insert_with(|| {
-                fs::read(path)
+                if ext(path) == "pkg"
+                    && !crate::scene::Package::open(path).is_ok_and(|pkg| pkg.has_coast())
+                {
+                    return serde_json::Value::Null;
+                }
+                fs::read(path.with_file_name("project.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok())
                     .unwrap_or_default()
@@ -79,6 +84,18 @@ impl App {
                             continue;
                         }
                         let label = match (id, key.as_str()) {
+                            ("3855050396", "bgm" | "visualizer" | "vizgain") => continue,
+                            ("3855050396", "master") => "Animations",
+                            ("3855050396", "hair") => "Hair and ribbon",
+                            ("3855050396", "tuft") => "Flyaway hair",
+                            ("3855050396", "jacket") => "Jacket",
+                            ("3855050396", "hem") => "Hem",
+                            ("3855050396", "sea") => "Waves",
+                            ("3855050396", "foam") => "Breakers",
+                            ("3855050396", "lights") => "Shore lights",
+                            ("3855050396", "rate") => "Animation speed",
+                            ("3855050396", "clock") => "Clock",
+                            ("3855050396", "clocklight") => "Clock brightness",
                             ("3854448174", "music") => "Music",
                             ("3854448174", "musicvolume") => "Music volume",
                             ("3854448174", "clickresponse") => "React to clicks",

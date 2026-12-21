@@ -358,13 +358,26 @@ impl Gpu {
     // Send large uncompressed TEX maps to GL in strips without a second
     // frame-sized CPU allocation. Preserve authored atlas coordinates.
     pub fn raw_map(&mut self, key: &str, path: &Path, w: i32, h: i32) -> R<Tex> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path).map_err(err)?;
+        let file = std::fs::File::open(path).map_err(err)?;
         if !(1..=8192).contains(&w)
             || !(1..=8192).contains(&h)
             || file.metadata().map_err(err)?.len() != w as u64 * h as u64 * 4
         {
             return Err("Invalid raw map dimensions".into());
+        }
+        self.upload_rgba(key, file, w, h)
+    }
+    pub fn upload_rgba(
+        &mut self,
+        key: &str,
+        mut file: impl std::io::Read,
+        w: i32,
+        h: i32,
+    ) -> R<Tex> {
+        let (width, height) = fx::texture_size(w as u32, h as u32);
+        if (width, height) != (w as u32, h as u32) {
+            let img = reduce_rgba(&mut file, w as u32, h as u32, width, height)?;
+            return self.image(key, &img, false);
         }
         let gl = &self.gl;
         let t = texture(gl, w, h, None, false, Layout::Stream)?;
@@ -887,4 +900,43 @@ fn mapped_bottom_up_matches_top_down() -> R<()> {
     gpu.read(&mut staging, None)?;
     assert!(staging == reference);
     Ok(())
+}
+
+// Reduce each output row from its corresponding source rows. A full-size
+// coastal atlas would otherwise need another 184 MiB of temporary storage.
+fn reduce_rgba(
+    mut file: impl std::io::Read,
+    w: u32,
+    h: u32,
+    width: u32,
+    height: u32,
+) -> R<image::RgbaImage> {
+    let mut out = image::RgbaImage::new(width, height);
+    let mut strip = vec![0; (w * h.div_ceil(height) * 4) as usize];
+    let mut start = 0;
+    for (i, dst) in out
+        .as_mut()
+        .chunks_exact_mut(width as usize * 4)
+        .enumerate()
+    {
+        let end = ((i as u32 + 1) * h).div_ceil(height);
+        let rows = end - start;
+        let bytes = &mut strip[..(w * rows * 4) as usize];
+        file.read_exact(bytes).map_err(err)?;
+        let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, rows, &*bytes).unwrap();
+        dst.copy_from_slice(&image::imageops::thumbnail(&src, width, 1));
+        start = end;
+    }
+    Ok(out)
+}
+
+#[test]
+fn streamed_reduction() {
+    let src = image::RgbaImage::from_fn(7, 11, |x, y| image::Rgba([x as u8, y as u8, 20, 255]));
+    let expected = image::imageops::thumbnail(&src, 3, 4);
+    assert_eq!(
+        reduce_rgba(&src.as_raw()[..], 7, 11, 3, 4).unwrap(),
+        expected
+    );
+    assert!(reduce_rgba(&src.as_raw()[..src.len() - 1], 7, 11, 3, 4).is_err());
 }
