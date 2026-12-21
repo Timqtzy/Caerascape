@@ -286,7 +286,7 @@ impl Options {
         slider(ui, "Light from left", &mut self.light_x, 0..=100, "%");
         slider(ui, "Light from top", &mut self.light_y, 0..=100, "%");
         slider(ui, "Brightness relief", &mut self.relief, 0..=100, "%");
-        ui.small("Screen-space lighting uses animated layers. Raise brightness relief for shadows and occlusion on flat scenes or Workshop video. It estimates height from brightness.");
+        ui.small("Screen-space lighting uses animated layers. Raise brightness relief for shadows and occlusion on flat scenes or local video. It estimates height from brightness.");
     }
 }
 impl Dialog {
@@ -297,9 +297,9 @@ impl Dialog {
             heading(ui, "Storage");
             ui.checkbox(
                 &mut p.storage_optimizer,
-                "Enable lossless Workshop storage optimizer",
+                "Enable lossless local storage optimizer",
             );
-            ui.small("Adds Optimize storage to Workshop scenes on Btrfs. Compression preserves quality and file size shown in Steam. Snapshots and shared copies can increase disk usage.");
+            ui.small("Adds Optimize storage to local scenes on Btrfs. Compression preserves quality and logical file size. Snapshots and shared copies can increase disk usage.");
         }
         heading(ui, "Automatic startup");
         #[cfg(target_os = "linux")]
@@ -423,10 +423,10 @@ impl Dialog {
             check(ui, "Use Windows video acceleration", &mut p.win_decoder);
             ui.small("Media Foundation can reduce CPU use but needs more memory. RAM caching selects OpenH264.");
         }
-        info(ui, "Video fallback", "OpenH264 · Workshop AVC");
+        info(ui, "Video fallback", "OpenH264 · local AVC");
         #[cfg(target_os = "linux")]
         check(ui, "Video hardware decoding · mpv", &mut p.hw);
-        check(ui, "Load Workshop video into RAM", &mut p.cache);
+        check(ui, "Load local video into RAM", &mut p.cache);
         info(ui, "Video loop", "Repeat");
         info(
             ui,
@@ -574,7 +574,7 @@ impl App {
  let arch=std::env::consts::ARCH;
  ui.label(format!("Version {version}  ·  {os}  ·  {arch}"));
  ui.label("Rust  /  OpenGL  /  OpenH264  /  Spine 4.2");
- ui.label("An independent wallpaper player. Steam subscriptions are managed in Steam.");
+ ui.label("An independent wallpaper player. Choose a local wallpaper folder in Library.");
  }
  }
  });
@@ -631,6 +631,11 @@ impl App {
         self.lib.options = d.prefs;
         self.persist();
         self.appearance(ctx);
+        #[cfg(windows)]
+        if ipc::client(){return;}
+        self.reload_players();
+    }
+    pub(crate) fn reload_players(&mut self){
         let mut errors = vec![];
         #[cfg(windows)]
         if let Err(e) = self
